@@ -1,0 +1,51 @@
+# Generated compiler products and caches. Qualified runtime libraries are tracked explicitly.
+__pycache__/
+*.py[cod]
+.cache/
+cache/
+cache_*/
+*_cache/
+build/
+build_*/
+*_build/
+build[0-9]*/
+*.o
+*.a
+*.so
+*.so.*
+*.dylib
+*.cubin
+*.ptx
+*.fatbin
+*.ii
+*.llir
+*.ttir
+*.ttgir
+*.mlir
+*.best_config
+*.module_id
+*.gpu
+*.cudafe*
+
+# Local benchmark inputs, outputs, and profiler captures.
+*.bin
+*.pt
+*.pth
+*.safetensors
+*.npy
+*.npz
+*.parquet
+*.gff
+*.gff3
+*.log
+*.pid
+*trace*.json
+*.nsys-rep
+*.sqlite
+*.swp
+
+# Standalone experimental checkout with its own Git history.
+/model/vendor/cutlass_tc_correction_268162f/
+
+# Earlier attempts kept on the allocation while the final release was assembled.
+/benchmark/amt_annotation/anogena2_release_incomplete_first/

@@ -64,11 +64,28 @@ GENATATOR-main/
 │   │   └── long_multispecies/
 │   ├── train.py
 │   └── infer.py             inference, TSV writing and accuracy calculation
+├── kernels/                 opt-in GPU decorators, CUDA kernels, and benchmarks
 ├── smoke_tests/
 └── tests/
 ```
 
 There is no separate task-level `evaluate.py`. Every `infer.py` entry point performs the evaluation available for that task.
+
+## Opt-in GPU acceleration
+
+On an NVIDIA A100, use your normal segmentation evaluation config to enable the
+optimized autoregressive decoder. Choose the profile that matches your model.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python -m kernels.infer_decoder \
+  --profile moderngena_base_gpt --config path/to/evaluation_config.json
+```
+
+The qualified environment uses PyTorch 2.5.1 for CUDA 12.1 and Transformers
+4.55.4. The decoder prepares graphs on demand. Other opt-in bindings compile
+their CUDA leaves on first use with CUDA 12.1 `nvcc`. See the
+[kernel setup and usage guide](kernels/README.md) for classifiers, U-Net,
+prepared encoder and decoder inference, and the qualified training bindings.
 
 ## Task workflows
 
