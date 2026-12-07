@@ -1,0 +1,263 @@
+"""Train a joint ModernGENA model with the native data and checkpoint formats."""
+
+import argparse
+import copy
+import logging
+import os
+from pathlib import Path
+import random
+import tempfile
+import time
+
+import numpy as np
+import torch
+import torch.distributed as dist
+from torch.utils.tensorboard import SummaryWriter
+from transformers import get_scheduler
+
+from genatator_core.config import load_json
+from genatator_core.infer_common import prepare_tokenizers
+from genatator_core.model_builders import build_model, load_finetuned_weights
+from genatator_core.run_management import atomic_save_json, create_training_run
+from genatator_core.torch_compat import trusted_torch_load
+from genatator_core.utils import set_seed
+
+from .data import datasets_from_config, training_span
+from .infer import prediction_settings
+from .nash import JointGradients
+from .sampling import JointSampler
+from .validation import tensor_batch, validate
+
+
+logger = logging.getLogger(__name__)
+
+
+def runtime(config):
+    rank, world = int(os.environ.get("RANK", 0)), int(os.environ.get("WORLD_SIZE", 1))
+    device = torch.device(config.get("device", "cuda"))
+    if device.type == "cuda":
+        device = torch.device("cuda", int(os.environ.get("LOCAL_RANK", 0)))
+        torch.cuda.set_device(device)
+    if world > 1:
+        dist.init_process_group("nccl" if device.type == "cuda" else "gloo")
+    return device, rank, world
+
+
+def rng_state(device):
+    algorithm, words, index, gaussian, cached = np.random.get_state()
+    return {
+        "python": random.getstate(),
+        "numpy": (algorithm, words.tolist(), index, gaussian, cached),
+        "torch": torch.get_rng_state(),
+        "cuda": torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
+    }
+
+
+def restore_rng(state, device):
+    random.setstate(state["python"])
+    algorithm, words, index, gaussian, cached = state["numpy"]
+    np.random.set_state((algorithm, np.asarray(words, dtype=np.uint32), index, gaussian, cached))
+    torch.set_rng_state(state["torch"])
+    if device.type == "cuda":
+        torch.cuda.set_rng_state(state["cuda"], device)
+
+
+def inference_config(config, checkpoint, directory):
+    prediction = copy.deepcopy(config["inference"])
+    prediction["checkpoint_path"] = str(checkpoint)
+    prediction["output_gff"] = str(directory / "predictions.gff")
+    prediction["output_types"] = str(directory / "transcript_types.json")
+    prediction["metrics_json"] = str(directory / "metrics.json")
+    return {
+        "model": copy.deepcopy(config["model"]),
+        "datasets": copy.deepcopy(config["validation"]),
+        "inference": prediction,
+        "postprocess": copy.deepcopy(config.get("postprocess", {})),
+    }
+
+
+def save_checkpoint(config, run_dir, model, optimizer, scheduler, sampler, state, fingerprints, rank, world, device):
+    local_rng = rng_state(device)
+    if dist.is_initialized():
+        states = [None] * world if rank == 0 else None
+        dist.gather_object(local_rng, states, dst=0)
+    else:
+        states = [local_rng]
+    checkpoint = run_dir / f"checkpoint-{state['global_step']}"
+    if rank == 0:
+        stage = Path(tempfile.mkdtemp(prefix=".joint-checkpoint-", dir=run_dir))
+        torch.save(model.state_dict(), stage / "pytorch_model.bin")
+        torch.save(optimizer.state_dict(), stage / "optimizer.pt")
+        torch.save(scheduler.state_dict(), stage / "scheduler.pt")
+        torch.save({"sampler": sampler.state_dict(), "rng": states, "fingerprints": fingerprints}, stage / "joint_state.pt")
+        atomic_save_json(state, stage / "trainer_state.json")
+        atomic_save_json(inference_config(config, checkpoint, checkpoint / "evaluation"), stage / "evaluation_config.json")
+        stage.rename(checkpoint)
+        chosen = Path(state["best_model_checkpoint"]) if state["best_model_checkpoint"] else checkpoint
+        atomic_save_json(inference_config(config, chosen, run_dir / "evaluation"), run_dir / "evaluation_config.json")
+        logger.info("Saved complete joint checkpoint %s", checkpoint)
+    if dist.is_initialized():
+        dist.barrier()
+    return checkpoint
+
+
+def load_checkpoint(checkpoint, model, optimizer, scheduler, sampler, fingerprints, rank, device):
+    saved = trusted_torch_load(checkpoint / "joint_state.pt", map_location="cpu")
+    if saved["fingerprints"] != fingerprints:
+        raise ValueError("Training or validation data changed since this joint checkpoint")
+    load_finetuned_weights(model, str(checkpoint))
+    optimizer.load_state_dict(trusted_torch_load(checkpoint / "optimizer.pt", map_location="cpu"))
+    scheduler.load_state_dict(trusted_torch_load(checkpoint / "scheduler.pt", map_location="cpu"))
+    sampler.load_state_dict(saved["sampler"])
+    restore_rng(saved["rng"][rank], device)
+    return load_json(checkpoint / "trainer_state.json")
+
+
+def optimizer_for(model, options):
+    decay, unregularized = [], []
+    for name, parameter in model.named_parameters():
+        if not parameter.requires_grad:
+            continue
+        target = unregularized if name.endswith(".bias") or "norm" in name.lower() else decay
+        target.append(parameter)
+    return torch.optim.AdamW(
+        [{"params": decay, "weight_decay": options["weight_decay"]}, {"params": unregularized, "weight_decay": 0.0}],
+        lr=options["learning_rate"],
+    )
+
+
+def log_scalars(writer, prefix, values, step):
+    for name, value in values.items():
+        if value is not None:
+            writer.add_scalar(f"{prefix}/{name}", value, step)
+
+
+def train(config, path):
+    options = config["training"]
+    if options["per_device_train_batch_size"] != 1 or options["per_device_eval_batch_size"] != 1:
+        raise ValueError("Joint training and validation require one encoder sample per GPU")
+    if options.get("fp16"):
+        raise ValueError("Use the configured BF16 autocast or FP32 for joint gradient collection.")
+    if not isinstance(config["nash_mtl"]["enabled"], bool):
+        raise ValueError("nash_mtl.enabled must be a Boolean")
+    device, rank, world = runtime(options)
+    seed = int(config["seed"])
+    set_seed(seed)
+    settings = prediction_settings(config)
+    finding_only = config["model"]["variant"] == "finding"
+    model_config = dict(config["model"], family="gpt", backbone_kind="moderngena")
+    tokenizer, nucleotide = prepare_tokenizers(model_config, task="segmentation")
+    data_options = [config["train"], config["validation"]]
+    for split in data_options:
+        for part in split.values():
+            if int(part["max_bpe_tokens"]) != int(config["model"]["encoder_context"]):
+                raise ValueError("Dataset BPE positions and the joint encoder context must agree")
+    loaded = [datasets_from_config(split, tokenizer, nucleotide, finding_only=finding_only) for split in data_options]
+    (finding, segmentation, tr_fingerprint), (val_finding, val_segmentation, va_fingerprint) = loaded
+    fingerprints = [tr_fingerprint, va_fingerprint]
+    sizes = {"finding": len(finding)}
+    if segmentation is not None:
+        sizes["segmentation"] = len(segmentation)
+    accumulation = int(options["gradient_accumulation_steps"])
+    sampler = JointSampler(sizes, seed, rank, world, accumulation)
+    logger.info("Joint update uses %d global samples (%d ranks × %d microbatches), datasets %s", world * accumulation, world, accumulation, sizes)
+
+    model = build_model({"model": dict(model_config, family="joint"), "_tokenizer": tokenizer}, task="joint").to(device)
+    optimizer = optimizer_for(model, options)
+    scheduler = get_scheduler(
+        options["lr_scheduler_type"], optimizer,
+        num_warmup_steps=int(options["warmup_steps"]), num_training_steps=int(options["max_steps"]),
+    )
+    plan = create_training_run(config, config_path=path)
+    directory = plan.run_dir
+    writer = SummaryWriter(str(directory / "tensorboard")) if rank == 0 else None
+    state = {"global_step": 0, "best_metric": None, "best_model_checkpoint": None, "without_improvement": 0}
+    if rank == 0:
+        atomic_save_json(config, directory / "training_config.json")
+    if plan.resume_from_checkpoint is not None:
+        state = load_checkpoint(plan.resume_from_checkpoint, model, optimizer, scheduler, sampler, fingerprints, rank, device)
+    else:
+        # Model initialization is identical on each replica. Dropout RNG is per rank.
+        set_seed(seed + rank)
+
+    try:
+        for step in range(state["global_step"] + 1, int(options["max_steps"]) + 1):
+            start = time.perf_counter()
+            model.train()
+            optimizer.zero_grad(set_to_none=True)
+            gradients = JointGradients(model, model.objectives, enabled=config["nash_mtl"]["enabled"])
+            decoder_positions = 0
+            for source, index in sampler.update():
+                if source == "finding":
+                    batch = tensor_batch(finding[index], device)
+                    with torch.autocast(device.type, dtype=torch.bfloat16, enabled=bool(options["bf16"])):
+                        output = model.finding(batch)
+                        losses = model.finding_losses(output, batch)
+                else:
+                    group, tokens = training_span(segmentation[index], config["train"]["segmentation"], tokenizer, nucleotide)
+                    with torch.autocast(device.type, dtype=torch.bfloat16, enabled=bool(options["bf16"])):
+                        output = model.span(tokens, allow_long=False)
+                        supervised = model.segmentation_losses(output, group, settings["splice_site_threshold"])
+                        decoder_positions = max(decoder_positions, supervised.decoder_positions)
+                        losses = supervised.losses
+                gradients.add(losses)
+            log = gradients.apply()
+            if "decoder" in model.objectives:
+                maximum = torch.tensor(decoder_positions, device=device)
+                if dist.is_initialized():
+                    dist.all_reduce(maximum, op=dist.ReduceOp.MAX)
+                log["decoder/max_positions"] = int(maximum)
+            norm = torch.nn.utils.clip_grad_norm_(model.parameters(), float(options["max_grad_norm"]), error_if_nonfinite=True)
+            optimizer.step()
+            scheduler.step()
+            optimizer.zero_grad(set_to_none=True)
+            del gradients
+            state["global_step"] = step
+            if writer and (step % options["logging_steps"] == 0 or step == 1):
+                log.update(gradient_norm=float(norm), seconds=time.perf_counter() - start, learning_rate=scheduler.get_last_lr()[0])
+                log_scalars(writer, "train", log, step)
+                logger.info("Step %d %s", step, {key: round(value, 6) for key, value in log.items()})
+
+            evaluated = step % options["eval_steps"] == 0 or step == options["max_steps"]
+            stop = False
+            if evaluated and rank == 0:
+                metrics = validate(model, (val_finding, val_segmentation), config["validation"], tokenizer, nucleotide, device, settings)
+                log_scalars(writer, "validation", metrics, step)
+                atomic_save_json(metrics, directory / "validation" / f"step-{step}.json")
+                metric = metrics[options["metric_for_best_model"]]
+                if metric is not None and (state["best_metric"] is None or metric > state["best_metric"]):
+                    state.update(best_metric=metric, best_model_checkpoint=str(directory / f"checkpoint-{step}"), without_improvement=0)
+                elif metric is not None:
+                    state["without_improvement"] += 1
+                stop = state["without_improvement"] >= options["patience"]
+                logger.info("Validation step %d selected metric %s", step, metric)
+            if evaluated or step % options["save_steps"] == 0:
+                save_checkpoint(config, directory, model, optimizer, scheduler, sampler, state, fingerprints, rank, world, device)
+            if evaluated and dist.is_initialized():
+                flag = torch.tensor(stop, device=device)
+                dist.broadcast(flag, src=0)
+                stop = bool(flag)
+            if stop:
+                break
+    finally:
+        if writer:
+            writer.close()
+        if dist.is_initialized():
+            dist.destroy_process_group()
+    return directory
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument("--resume-from-checkpoint", type=Path)
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    config = load_json(args.config)
+    if args.resume_from_checkpoint:
+        config["training"]["resume_from_checkpoint"] = str(args.resume_from_checkpoint)
+    train(config, args.config)
+
+
+if __name__ == "__main__":
+    main()

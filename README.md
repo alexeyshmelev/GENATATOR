@@ -87,6 +87,11 @@ their CUDA leaves on first use with CUDA 12.1 `nvcc`. See the
 [kernel setup and usage guide](kernels/README.md) for classifiers, U-Net,
 prepared encoder and decoder inference, and the qualified training bindings.
 
+## Joint ModernGENA models
+
+See the [joint model configurations and commands](experiments/joint_models/README.md)
+for combined gene finding, transcript type, and exon chain prediction.
+
 ## Task workflows
 
 ### Gene-finding edge model

@@ -184,6 +184,12 @@ def _gpt_config(model_cfg: Dict[str, Any]) -> Dict[str, Any]:
 def build_model(cfg: Dict[str, Any], task: str):
     model_cfg = cfg["model"]
     family = model_cfg["family"]
+    if family == "joint":
+        from .joint.model import build_joint_model
+
+        if task != "joint" or model_cfg.get("backbone_kind") != "moderngena":
+            raise ValueError("Joint models require task='joint' and the ModernGENA backbone")
+        return build_joint_model(model_cfg, cfg["_tokenizer"])
     is_gpt = family == "gpt"
     if "head_kind" in model_cfg:
         raise RuntimeError(

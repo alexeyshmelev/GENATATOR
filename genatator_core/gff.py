@@ -49,7 +49,9 @@ def write_finding_gff(records: List[Dict], path: str | Path) -> None:
             f.write(f"{chrom}\tGENATATOR\texon\t{gff_start}\t{gff_end}\t.\t{strand}\t.\t{_attr({'ID': f'{tx_id}.exon1', 'Parent': tx_id})}\n")
 
 
-def write_segmentation_gff(records: List[Dict], path: str | Path, coordinate_mode: str = "transcript") -> None:
+def write_segmentation_gff(
+    records: List[Dict], path: str | Path, coordinate_mode: str = "transcript", *, merge_gene_records: bool = False,
+) -> None:
     """Write GFF3 for the official segmentation metric.
 
     The segmentation metric expects prediction files with ``seqid`` equal to the
@@ -57,6 +59,19 @@ def write_segmentation_gff(records: List[Dict], path: str | Path, coordinate_mod
     transcript-relative coordinates rather than chromosome coordinates. This is
     intentionally different from the gene-finding GFF writer.
     """
+    genes = {}
+    seen = set()
+    if merge_gene_records:
+        if coordinate_mode != "genome":
+            raise ValueError("Shared genes require genome coordinates")
+        for record in records:
+            key = (record["chrom"], record["gene_id"], record["strand"])
+            start, end = int(record["start"]), int(record["end"])
+            if key in genes:
+                previous_start, previous_end = genes[key]
+                start, end = min(start, previous_start), max(end, previous_end)
+            genes[key] = start, end
+
     path = Path(path).expanduser()
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
@@ -84,7 +99,14 @@ def write_segmentation_gff(records: List[Dict], path: str | Path, coordinate_mod
             else:
                 raise RuntimeError(f"Unsupported segmentation GFF coordinate_mode={coordinate_mode!r}")
 
-            f.write(f"{seqid}\tGENATATOR\tgene\t{tx_start}\t{tx_end}\t.\t{strand}\t.\t{_attr({'ID': gene_id})}\n")
+            if merge_gene_records:
+                key = (seqid, gene_id, strand)
+                if key not in seen:
+                    gene_start, gene_end = genes[key]
+                    f.write(f"{seqid}\tGENATATOR\tgene\t{gene_start + 1}\t{gene_end}\t.\t{strand}\t.\t{_attr({'ID': gene_id})}\n")
+                    seen.add(key)
+            else:
+                f.write(f"{seqid}\tGENATATOR\tgene\t{tx_start}\t{tx_end}\t.\t{strand}\t.\t{_attr({'ID': gene_id})}\n")
             f.write(f"{seqid}\tGENATATOR\t{typ}\t{tx_start}\t{tx_end}\t.\t{strand}\t.\t{_attr({'ID': tx_id, 'Parent': gene_id})}\n")
             for j, (s, e) in enumerate(exons, 1):
                 a = source_start + s + 1 if coordinate_mode == "genome" else s + 1
