@@ -26,22 +26,11 @@ from genatator_core.postprocess import pair_intervals
 from genatator_core.run_management import FINDING_POSTPROCESS_DEFAULTS, atomic_save_json
 
 from .data import datasets_from_config, tokenize_span
-from .validation import cds_for_chain, type_metrics
+from .decoding import locus_records, prediction_settings
+from .validation import type_metrics
 
 
 logger = logging.getLogger(__name__)
-
-
-def prediction_settings(config):
-    settings = dict(config["inference"])
-    if int(settings.get("batch_size", 1)) != 1:
-        raise ValueError("Joint inference requires batch size one")
-    if int(settings["top_k"]) < 1:
-        raise ValueError("top_k must be positive")
-    threshold = settings["splice_site_threshold"]
-    if not isinstance(threshold, (float, int)) or not 0 < threshold < 1:
-        raise ValueError("splice_site_threshold must be between zero and one")
-    return settings
 
 
 def finding_tracks(model, dataset, device, bf16):
@@ -94,31 +83,6 @@ def paired_loci(tracks, overrides=None):
             yield (genome, chrom), pair
 
 
-def _locus_records(model, dna, locus, locus_index, tokenizer, nucleotide, device, settings):
-    tokens = tokenize_span(dna, tokenizer, nucleotide)
-    with torch.autocast(device.type, dtype=torch.bfloat16, enabled=settings["bf16"]):
-        output = model.span(tokens, allow_long=True)
-        chains = model.generate_chains(output, locus["strand"], settings["splice_site_threshold"], settings["top_k"])
-    is_lnc = bool(output.transcript_type >= 0)
-    if not chains:
-        logger.info("No complete exon chain for %s:%d-%d %s", locus["chrom"], locus["start"], locus["end"], locus["strand"])
-    records = []
-    for index, (_, chain) in enumerate(chains, 1):
-        first, last = chain[0][0], chain[-1][1]
-        cds = cds_for_chain(dna, chain, locus["strand"], is_lnc)
-        records.append({
-            **locus,
-            "start": locus["start"] + first,
-            "end": locus["start"] + last,
-            "gene_id": f"GENATATOR_gene_{locus_index}",
-            "transcript_id": f"GENATATOR_tx_{locus_index}_{index}",
-            "transcript_type": "lnc_RNA" if is_lnc else "mRNA",
-            "exons": [(lo - first, hi - first) for lo, hi in chain],
-            "cds": [(lo - first, hi - first) for lo, hi in cds],
-        })
-    return records
-
-
 def _finding_metrics(tracks, truth):
     metrics = {}
     for name, part, channels in (
@@ -166,7 +130,7 @@ def run(config, mode, checkpoint=None):
                 if not start <= locus["start"] < locus["end"] <= end:
                     raise ValueError(f"Finding interval outside materialized forward chromosome data: {locus}")
                 dna, _, _, _ = finding.finding_store.get_slice(key, locus["start"] - start, locus["end"] - start)
-                records.extend(_locus_records(model, dna, locus, index, tokenizer, nucleotide, device, settings))
+                records.extend(locus_records(model, dna, locus, index, tokenizer, nucleotide, device, settings))
         finding.release_finding_cache()
     else:
         typed, logits, targets = [], [], []
@@ -174,7 +138,7 @@ def run(config, mode, checkpoint=None):
             meta = group.metadata
             if mode == 2:
                 locus = {"chrom": meta.chrom, "strand": meta.strand, "start": meta.start, "end": meta.end}
-                records.extend(_locus_records(model, group.dna, locus, index, tokenizer, nucleotide, device, settings))
+                records.extend(locus_records(model, group.dna, locus, index, tokenizer, nucleotide, device, settings))
             else:
                 tokens = tokenize_span(group.dna, tokenizer, nucleotide)
                 with torch.autocast(device.type, dtype=torch.bfloat16, enabled=settings["bf16"]):

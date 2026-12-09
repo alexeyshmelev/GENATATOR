@@ -53,7 +53,49 @@ in the group. The config field `model.decoder.context` controls the position
 budget. If the full prefix and history cannot fit, the run reports the
 overflow.
 
-## Inference
+## Whole-genome inference from FASTA
+
+Run from the GENATATOR checkout in its installed environment with a local
+joint checkpoint and the generated evaluation config.
+
+```bash
+python -m genatator_core.joint.genome \
+  --config /path/to/checkpoint/evaluation_config.json \
+  --fasta /path/to/assembly.fa \
+  --output-dir /path/to/annotation-run
+```
+
+For parallel inference, use one process per GPU.
+
+```bash
+torchrun --standalone --nproc-per-node=4 --module genatator_core.joint.genome \
+  --config /path/to/checkpoint/evaluation_config.json \
+  --fasta /path/to/assembly.fa \
+  --output-dir /path/to/annotation-run
+```
+
+Both finding heads run in a single forward pass for each overlapping window.
+The pipeline reconstructs the six channels in window order, then averages
+forward and reverse-complement scores with strand channels exchanged.
+FFT smoothing, peak pairing, and intragenic filtering produce candidate spans.
+The finding-only model writes those spans to GFF3. The other models reuse the
+same resident checkpoint on each retained span for transcript typing, predicted
+splice-site and exon-filling candidates, and free-running exon assembly. The
+existing CDS heuristic annotates mRNA chains. Each mode uses its existing peak
+and boundary convention. Finding-only defaults to 0.15 prominence and full
+annotation defaults to 0.10. The default region filter requires 99% coverage
+above 0.5. Generated config overrides still apply.
+
+The output directory contains the GFF3, input hashes, a run summary, and
+chromosome-level probability arrays. Per-window and per-span results are saved
+atomically. Rerunning the same configuration in the same directory resumes
+from those files. Supply a separate output directory when changing an input or
+setting. The summary records spans with no complete chain and spans that exceed
+the decoder's context. Finding-only inference accepts `--reference` to score
+per-channel ROC-AUC and average precision against exact sites and merged
+transcript spans from a same-assembly GFF.
+
+## Inference on configured datasets
 
 Use the generated `evaluation_config.json` in the run directory to evaluate
 the selected checkpoint. The matching checked-in `*_infer.json` can also be

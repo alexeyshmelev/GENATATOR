@@ -116,7 +116,8 @@ def write_segmentation_gff(
                 for j, (s, e) in enumerate(cds, 1):
                     a = source_start + s + 1 if coordinate_mode == "genome" else s + 1
                     b = source_start + e if coordinate_mode == "genome" else e
-                    f.write(f"{seqid}\tGENATATOR\tCDS\t{a}\t{b}\t.\t{strand}\t0\t{_attr({'ID': f'{tx_id}.cds{j}', 'Parent': tx_id})}\n")
+                    phase = r.get("cds_phases", {}).get((s, e), 0)
+                    f.write(f"{seqid}\tGENATATOR\tCDS\t{a}\t{b}\t.\t{strand}\t{phase}\t{_attr({'ID': f'{tx_id}.cds{j}', 'Parent': tx_id})}\n")
 
 
 def _best_interval_from_scores(scores: np.ndarray, min_len: int = 16) -> List[tuple[int, int]]:
