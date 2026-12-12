@@ -45,100 +45,120 @@ def nash_weights(gram, *, iterations=50, tolerance=1e-6):
     raise ArithmeticError("Nash-MTL bargaining equation did not converge")
 
 
-class JointGradients:
-    """Normalize active losses globally and preserve ordinary head gradients."""
+def _sum_across_ranks(parameters, gradients):
+    """Sum sparse task participation without giving globally unused weights a gradient."""
+    if not dist.is_initialized():
+        return
+    used = torch.zeros(len(parameters), dtype=torch.int32, device=parameters[0].device)
+    used[list(gradients)] = 1
+    dist.all_reduce(used, op=dist.ReduceOp.MAX)
+    for index in used.nonzero().flatten().tolist():
+        if index not in gradients:
+            gradients[index] = torch.zeros_like(parameters[index], dtype=torch.float32)
+        dist.all_reduce(gradients[index])
 
-    def __init__(self, model, objectives, *, enabled):
-        self.shared_ids = {id(parameter) for parameter in model.encoder.parameters()}
-        self.parameters = tuple(parameter for parameter in model.parameters() if parameter.requires_grad)
-        self.shared = tuple(index for index, parameter in enumerate(self.parameters) if id(parameter) in self.shared_ids)
-        self.objectives = tuple(objectives)
+
+class JointGradients:
+    """One global mean per task. Only Nash needs separate encoder gradients."""
+
+    def __init__(self, model, task_sets, *, enabled):
+        self.parameters = tuple(p for p in model.parameters() if p.requires_grad)
+        self.device = self.parameters[0].device
         self.enabled = enabled
-        self.gradients = {}
-        self.counts = Counter()
+        encoder = set(model.encoder.parameters())
+        self.shared = {i for i, p in enumerate(self.parameters) if p in encoder}
+        counts = Counter(task for tasks in task_sets for task in tasks)
+        totals = torch.tensor([counts[t] for t in model.objectives], device=self.device)
+        if dist.is_initialized():
+            dist.all_reduce(totals)
+        self.counts = {t: n for t, n in zip(model.objectives, totals.tolist(), strict=True) if n}
+        if not self.counts:
+            raise ValueError("Joint update has no supervised objectives on any rank")
         self.loss_totals = Counter()
+        self.gradients = {task: {} for task in self.counts} if enabled else {}
 
     def add(self, losses):
-        for index, (task, loss) in enumerate(losses.items()):
-            if task not in self.objectives or not bool(torch.isfinite(loss)):
+        for task, loss in losses.items():
+            if task not in self.counts or not bool(torch.isfinite(loss)):
                 raise ValueError(f"Unknown objective or nonfinite loss for {task}")
-            entries = self.gradients.setdefault(task, {})
-            gradients = torch.autograd.grad(loss, self.parameters, allow_unused=True, retain_graph=index + 1 < len(losses))
-            for position, value in enumerate(gradients):
-                if value is not None:
-                    value = value.detach().float()
-                    if position in entries:
-                        entries[position].add_(value)
-                    else:
-                        entries[position] = value
-            self.counts[task] += 1
             self.loss_totals[task] += float(loss.detach())
+        # Sum after differentiation. A single BF16 backward of the loss sum
+        # can round differently from the individual task derivatives.
+        for index, (task, loss) in enumerate(losses.items()):
+            # A separate call scope releases the temporary tuple before the next backward.
+            self._add_task(task, loss, retain_graph=index + 1 < len(losses))
+
+    def _add_task(self, task, loss, *, retain_graph):
+        gradients = torch.autograd.grad(loss, self.parameters, allow_unused=True, retain_graph=retain_graph)
+        for index, value in enumerate(gradients):
+            if value is None:
+                continue
+            value = value.detach().float()
+            if self.enabled and index in self.shared:
+                entries = self.gradients[task]
+                if index in entries:
+                    entries[index].add_(value)
+                else:
+                    entries[index] = value
+            else:
+                parameter = self.parameters[index]
+                if parameter.grad is None:
+                    parameter.grad = value.div(self.counts[task])
+                else:
+                    parameter.grad.add_(value, alpha=1 / self.counts[task])
 
     def apply(self):
-        device = self.parameters[0].device
-        distributed = dist.is_initialized()
-        totals = torch.tensor(
-            [(self.counts[task], self.loss_totals[task]) for task in self.objectives],
-            dtype=torch.float64, device=device,
-        )
-        if distributed:
+        totals = torch.tensor([self.loss_totals[t] for t in self.counts], dtype=torch.float64, device=self.device)
+        if dist.is_initialized():
             dist.all_reduce(totals)
-        active = []
-        log = {}
-        for task, (count, value) in zip(self.objectives, totals.tolist(), strict=True):
-            if count == 0:
-                continue
-            active.append(task)
-            log[f"loss/{task}"] = value / count
-            gradients = self.gradients.setdefault(task, {})
-            if distributed:
-                used = torch.zeros(len(self.parameters), dtype=torch.int32, device=device)
-                used[list(gradients)] = 1
-                dist.all_reduce(used, op=dist.ReduceOp.MAX)
-                for index in used.nonzero().flatten().tolist():
-                    if index not in gradients:
-                        gradients[index] = torch.zeros_like(self.parameters[index], dtype=torch.float32)
-                    dist.all_reduce(gradients[index])
-            for value in gradients.values():
-                value.div_(count)
-        if not active:
-            raise ValueError("Joint update has no supervised objectives on any rank")
+        log = {f"loss/{t}": v / self.counts[t] for t, v in zip(self.counts, totals.tolist(), strict=True)}
+        ordinary = {i: p.grad for i, p in enumerate(self.parameters) if p.grad is not None}
+        _sum_across_ranks(self.parameters, ordinary)
+        for index, value in ordinary.items():
+            self.parameters[index].grad = value
 
-        scales = dict.fromkeys(active, 1.0)
         if self.enabled:
-            gram = torch.zeros((len(active), len(active)), device=device)
-            for index in self.shared:
-                members = [(i, self.gradients[task][index].reshape(-1)) for i, task in enumerate(active) if index in self.gradients[task]]
-                if members:
-                    indices, vectors = zip(*members, strict=True)
-                    selected = torch.tensor(indices, device=device)
-                    rows = torch.stack(vectors)
-                    gram[selected[:, None], selected] += rows @ rows.T
-            gram = gram.double().cpu().numpy()
-            used = np.flatnonzero(np.diag(gram) > 0)
-            for task, norm_squared in zip(active, np.diag(gram), strict=True):
-                log[f"encoder_grad_norm/{task}"] = float(np.sqrt(norm_squared))
-            if used.size:
-                try:
-                    weights = nash_weights(gram[np.ix_(used, used)])
-                except (ArithmeticError, ValueError, np.linalg.LinAlgError) as error:
-                    logger.warning("Nash bargaining unavailable for %s. Using ordinary encoder gradients for this update. %s", active, error)
-                    log["nash/fallback"] = 1.0
-                else:
-                    for index, weight in zip(used, weights, strict=True):
-                        scales[active[index]] = float(weight)
-                log.update({f"encoder_scale/{task}": scale for task, scale in scales.items()})
+            for task, gradients in self.gradients.items():
+                _sum_across_ranks(self.parameters, gradients)
+                for value in gradients.values():
+                    value.div_(self.counts[task])
+            self._combine_encoder(log)
+        return log
 
-        for index, parameter in enumerate(self.parameters):
+    def _combine_encoder(self, log):
+        active = list(self.counts)
+        scales = dict.fromkeys(active, 1.0)
+        gram = torch.zeros((len(active), len(active)), device=self.device)
+        for index in sorted(self.shared):
+            members = [(i, self.gradients[task][index].reshape(-1)) for i, task in enumerate(active) if index in self.gradients[task]]
+            if members:
+                indices, vectors = zip(*members, strict=True)
+                selected = torch.tensor(indices, device=self.device)
+                rows = torch.stack(vectors)
+                gram[selected[:, None], selected] += rows @ rows.T
+        gram = gram.double().cpu().numpy()
+        used = np.flatnonzero(np.diag(gram) > 0)
+        for task, norm_squared in zip(active, np.diag(gram), strict=True):
+            log[f"encoder_grad_norm/{task}"] = float(np.sqrt(norm_squared))
+        if used.size:
+            try:
+                weights = nash_weights(gram[np.ix_(used, used)])
+            except (ArithmeticError, ValueError, np.linalg.LinAlgError) as error:
+                logger.warning("Nash bargaining unavailable for %s. Using ordinary encoder gradients for this update. %s", active, error)
+                log["nash/fallback"] = 1.0
+            else:
+                for index, weight in zip(used, weights, strict=True):
+                    scales[active[index]] = float(weight)
+            log.update({f"encoder_scale/{task}": scale for task, scale in scales.items()})
+
+        for index in self.shared:
             combined = None
             for task in active:
-                value = self.gradients[task].get(index)
+                value = self.gradients[task].pop(index, None)
                 if value is None:
                     continue
-                scale = scales[task] if id(parameter) in self.shared_ids else 1.0
                 if combined is None:
-                    combined = value.mul(scale)
+                    combined = value.mul(scales[task])
                 else:
-                    combined.add_(value, alpha=scale)
-            parameter.grad = None if combined is None else combined.to(parameter.dtype)
-        return log
+                    combined.add_(value, alpha=scales[task])
+            self.parameters[index].grad = combined

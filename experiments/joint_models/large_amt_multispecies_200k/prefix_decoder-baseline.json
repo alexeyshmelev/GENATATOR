@@ -106,7 +106,8 @@
     "gradient_accumulation_steps": 2,
     "learning_rate": 5e-05,
     "metric_for_best_model": "segmentation/interval_f1_exon",
-    "dataloader_num_workers": 3
+    "dataloader_num_workers": 3,
+    "checkpoint_unet_chunks": true
   },
   "nash_mtl": {
     "enabled": false

@@ -133,6 +133,51 @@ def log_scalars(writer, prefix, values, step):
             writer.add_scalar(f"{prefix}/{name}", value, step)
 
 
+def supervised_tasks(source, item, variant):
+    """Count labels before backward so each task uses its global sample mean."""
+    if source == "finding":
+        return {"edge", "region"} if item["labels_mask"].bool().any() else set()
+    group, _ = item
+    tasks = {"splice_site", "exon_filling"}
+    if group.transcript_type is not None:
+        tasks.add("transcript_type")
+    # The crop starts at zero. Both junction endpoints and a decoder target
+    # require at least one complete reference exon in this window.
+    if any(hi <= len(group.dna) for ref in group.references for _, hi in ref.exons):
+        tasks.add("junction" if variant == "junction" else "decoder")
+    return tasks
+
+
+def train_update(model, examples, config, settings, device):
+    options = config["training"]
+    tasks = [supervised_tasks(source, item, config["model"]["variant"]) for source, item in examples]
+    gradients = JointGradients(model, tasks, enabled=config["nash_mtl"]["enabled"])
+    decoder_positions = 0
+    for (source, item), expected in zip(examples, tasks, strict=True):
+        with torch.autocast(device.type, dtype=torch.bfloat16, enabled=bool(options["bf16"])):
+            if source == "finding":
+                output = model.finding(item)
+                losses = model.finding_losses(output, item)
+            else:
+                group, tokens = item
+                output = model.span(tokens, allow_long=False, checkpoint_chunks=options.get("checkpoint_unet_chunks", False))
+                supervised = model.segmentation_losses(output, group, settings["splice_site_threshold"])
+                decoder_positions = max(decoder_positions, supervised.decoder_positions)
+                losses = supervised.losses
+                del supervised
+        if losses.keys() != expected:
+            raise RuntimeError(f"Expected supervision for {expected}, got {list(losses)}")
+        gradients.add(losses)
+        del losses, output
+    log = gradients.apply()
+    if "decoder" in model.objectives:
+        maximum = torch.tensor(decoder_positions, device=device)
+        if dist.is_initialized():
+            dist.all_reduce(maximum, op=dist.ReduceOp.MAX)
+        log["decoder/max_positions"] = int(maximum)
+    return log
+
+
 def train(config, path):
     options = config["training"]
     if options["per_device_train_batch_size"] != 1 or options["per_device_eval_batch_size"] != 1:
@@ -141,6 +186,8 @@ def train(config, path):
         raise ValueError("Use the configured BF16 autocast or FP32 for joint gradient collection.")
     if not isinstance(config["nash_mtl"]["enabled"], bool):
         raise ValueError("nash_mtl.enabled must be a Boolean")
+    if not isinstance(options.get("checkpoint_unet_chunks", False), bool):
+        raise ValueError("training.checkpoint_unet_chunks must be a Boolean")
     device, rank, world = runtime(options)
     seed = int(config["seed"])
     set_seed(seed)
@@ -183,8 +230,8 @@ def train(config, path):
 
     workers = int(options.get("dataloader_num_workers", 0))
     loader = None
+    samples = JointSamples(finding, segmentation, config["train"], tokenizer, nucleotide)
     if workers:
-        samples = JointSamples(finding, segmentation, config["train"], tokenizer, nucleotide)
         loader = JointBatchLoader(sampler, samples, device, workers, int(options.get("dataloader_prefetch_factor", 1)))
         logger.info("Preparing joint samples with %d CPU workers per rank", workers)
     try:
@@ -192,37 +239,19 @@ def train(config, path):
             start = time.perf_counter()
             model.train()
             optimizer.zero_grad(set_to_none=True)
-            gradients = JointGradients(model, model.objectives, enabled=config["nash_mtl"]["enabled"])
-            decoder_positions = 0
-            examples = loader.next_batch() if loader is not None else sampler.update()
-            for source, item in examples:
-                if source == "finding":
-                    batch = item if loader is not None else tensor_batch(finding[item], device)
-                    with torch.autocast(device.type, dtype=torch.bfloat16, enabled=bool(options["bf16"])):
-                        output = model.finding(batch)
-                        losses = model.finding_losses(output, batch)
-                else:
-                    if loader is not None:
-                        group, tokens = item
-                    else:
-                        group, tokens = training_span(segmentation[item], config["train"]["segmentation"], tokenizer, nucleotide)
-                    with torch.autocast(device.type, dtype=torch.bfloat16, enabled=bool(options["bf16"])):
-                        output = model.span(tokens, allow_long=False)
-                        supervised = model.segmentation_losses(output, group, settings["splice_site_threshold"])
-                        decoder_positions = max(decoder_positions, supervised.decoder_positions)
-                        losses = supervised.losses
-                gradients.add(losses)
-            log = gradients.apply()
-            if "decoder" in model.objectives:
-                maximum = torch.tensor(decoder_positions, device=device)
-                if dist.is_initialized():
-                    dist.all_reduce(maximum, op=dist.ReduceOp.MAX)
-                log["decoder/max_positions"] = int(maximum)
+            if loader is not None:
+                examples = loader.next_batch()
+            else:
+                examples = []
+                for assignment in sampler.update():
+                    (source, _), item = samples[assignment]
+                    examples.append((source, tensor_batch(item, device) if source == "finding" else item))
+            log = train_update(model, examples, config, settings, device)
+            del examples
             norm = torch.nn.utils.clip_grad_norm_(model.parameters(), float(options["max_grad_norm"]), error_if_nonfinite=True)
             optimizer.step()
             scheduler.step()
             optimizer.zero_grad(set_to_none=True)
-            del gradients
             state["global_step"] = step
             if writer and (step % options["logging_steps"] == 0 or step == 1):
                 log.update(gradient_norm=float(norm), seconds=time.perf_counter() - start, learning_rate=scheduler.get_last_lr()[0])

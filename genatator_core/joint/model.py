@@ -1,10 +1,12 @@
 """One ModernGENA encoder with separate joint finding and annotation heads."""
 
 from dataclasses import dataclass
+from functools import partial
 
 import torch
 from torch import nn
 from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint
 
 from genatator_core.gpt_models import expand_bpe_states_to_nucleotides
 from genatator_core.unet import UNET1DSegmentationHead, run_unet_in_chunks_single_sample
@@ -158,10 +160,12 @@ class JointTranscriptModel(JointFindingModel):
             raise ValueError("The encoder did not cover the complete genomic span")
         return expanded, cls
 
-    def span(self, tokens, *, allow_long):
+    def span(self, tokens, *, allow_long, checkpoint_chunks=False):
         expanded, cls = self._span_states(tokens, allow_long)
+        # Only the stateless U-Net is recomputed. AMT memory advances once.
+        unet = partial(checkpoint, self.unet, use_reentrant=False) if checkpoint_chunks else self.unet
         refined = run_unet_in_chunks_single_sample(
-            expanded, unet=self.unet, activation_fn=self.activation, chunk_size=self.unet_chunk_size,
+            expanded, unet=unet, activation_fn=self.activation, chunk_size=self.unet_chunk_size,
         )
         features = (expanded + refined)[0]
         return SpanPrediction(
