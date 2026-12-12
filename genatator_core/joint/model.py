@@ -96,6 +96,7 @@ class JointTranscriptModel(JointFindingModel):
         elif self.variant in {"bos_decoder", "prefix_decoder"}:
             self.junction = None
             self.pointer = ExonPointer(width, config["decoder"], self.variant == "prefix_decoder")
+            self.reference_only = config["decoder"].get("reference_only_supervision", False)
         else:
             raise ValueError(f"Unknown joint transcript variant {self.variant!r}")
         final = "junction" if self.junction is not None else "decoder"
@@ -204,10 +205,13 @@ class JointTranscriptModel(JointFindingModel):
             capacity = None
             if self.pointer.candidate_prefix:
                 capacity = self.pointer.context - 1 - max(map(len, reference_chains))
-            _, predicted = self._predicted_candidates(output, strand, threshold, capacity)
             reference_exons = {exon for chain in reference_chains for exon in chain}
-            candidates = tuple(sorted(set(predicted) | reference_exons))
-            inserted = len(reference_exons.difference(predicted))
+            if self.reference_only:
+                candidates = tuple(sorted(reference_exons))
+            else:
+                _, predicted = self._predicted_candidates(output, strand, threshold, capacity)
+                candidates = tuple(sorted(set(predicted) | reference_exons))
+                inserted = len(reference_exons.difference(predicted))
             candidate_count = len(candidates)
             longest_reference = max(map(len, reference_chains))
             decoder_positions = longest_reference + (candidate_count + 1 if self.pointer.candidate_prefix else 0)

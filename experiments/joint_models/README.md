@@ -134,4 +134,4 @@ class is absent.
 The junction search sums log junction probabilities and ranks complete
 chains exactly under that rule. A single-exon chain has an empty sum of zero,
 so it can rank ahead of a multi-exon chain. Decoder inference uses approximate
-beam search. The default `top_k` is 2 in both cases.
+beam search. The default `top_k` is 1 in both cases.

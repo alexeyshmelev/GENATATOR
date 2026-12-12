@@ -9,6 +9,7 @@ import os
 import shutil
 import tempfile
 from array import array
+from bisect import bisect_right
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -1383,18 +1384,27 @@ def load_finding_parquet_groups(cfg: Dict[str, Any]) -> Dict[Tuple[str, str], Li
 
 
 class FindingChromosomeStore:
-    """Keep parquet descriptors for every chromosome and one assembled chromosome in RAM."""
+    """Read exact finding windows from indexed chromosome parquet blocks."""
 
-    def __init__(self, groups: Dict[Tuple[str, str], List[Dict[str, Any]]], target_indices: Sequence[int]):
+    def __init__(self, groups: Dict[Tuple[str, str], List[Dict[str, Any]]], target_indices: Sequence[int], *, window_reads=False):
         self.groups = groups
         self.target_indices = list(target_indices)
         self.spans: Dict[Tuple[str, str], Tuple[int, int, int]] = {}
+        self.window_reads = window_reads
+        self.block_ends = {}
         for key, blocks in groups.items():
             metas = [parse_metadata(block["metadata"]) for block in blocks]
             start = min(meta.start for meta in metas)
             end = max(meta.end for meta in metas)
             chrom_length = max([meta.chrom_length for meta in metas] + [end])
             self.spans[key] = (start, end, chrom_length)
+            if window_reads:
+                previous_end = start
+                for meta in metas:
+                    if meta.start != previous_end or meta.end <= meta.start:
+                        raise RuntimeError(f"Finding chromosome blocks contain a gap or overlap for {key} at {previous_end}")
+                    previous_end = meta.end
+                self.block_ends[key] = tuple(meta.end for meta in metas)
         self._cache_key: Optional[Tuple[str, str]] = None
         self._cache: Optional[Dict[str, Any]] = None
 
@@ -1407,6 +1417,37 @@ class FindingChromosomeStore:
     def release(self) -> None:
         self._cache_key = None
         self._cache = None
+
+    def _checked_block(self, descriptor, expected_meta):
+        block = _read_parquet_block_row(descriptor["parquet_path"], self.target_indices)
+        actual_meta = parse_metadata(block["metadata"])
+        if (actual_meta.genome, actual_meta.chrom, actual_meta.start, actual_meta.end) != (
+            expected_meta.genome, expected_meta.chrom, expected_meta.start, expected_meta.end
+        ):
+            raise RuntimeError(f"Finding parquet metadata changed after indexing: {descriptor['parquet_path']}")
+        length = actual_meta.end - actual_meta.start
+        if length != len(block["dna_sequence"]) or block["targets"].shape != (length, len(self.target_indices)):
+            raise RuntimeError(f"Finding block sequence or target length mismatch: {descriptor['parquet_path']}")
+        return block
+
+    def _read_window(self, key, start, end):
+        first = bisect_right(self.block_ends[key], start)
+        sequences = []
+        targets = np.empty((end - start, len(self.target_indices)), dtype=np.float32)
+        blocks = self.groups[key]
+        for index in range(first, len(blocks)):
+            descriptor = blocks[index]
+            meta = parse_metadata(descriptor["metadata"])
+            if meta.start >= end:
+                break
+            block = self._checked_block(descriptor, meta)
+            lo, hi = max(start, meta.start), min(end, meta.end)
+            sequences.append(block["dna_sequence"][lo - meta.start:hi - meta.start])
+            targets[lo - start:hi - start] = block["targets"][lo - meta.start:hi - meta.start]
+        sequence = "".join(sequences)
+        if len(sequence) != end - start:
+            raise RuntimeError(f"Incomplete finding window for {key}: {start}-{end}")
+        return sequence, targets
 
     def _assemble(self, key: Tuple[str, str]) -> Dict[str, Any]:
         if self._cache_key == key and self._cache is not None:
@@ -1426,23 +1467,12 @@ class FindingChromosomeStore:
                     f"Finding chromosome blocks contain a {relation} for {key}: "
                     f"expected_start={expected_start} block_start={expected_meta.start}"
                 )
-            block = _read_parquet_block_row(descriptor["parquet_path"], self.target_indices)
-            actual_meta = parse_metadata(block["metadata"])
-            if (actual_meta.genome, actual_meta.chrom, actual_meta.start, actual_meta.end) != (
-                expected_meta.genome, expected_meta.chrom, expected_meta.start, expected_meta.end
-            ):
-                raise RuntimeError(f"Finding parquet metadata changed after indexing: {descriptor['parquet_path']}")
-            block_length = actual_meta.end - actual_meta.start
-            if block_length != len(block["dna_sequence"]):
-                raise RuntimeError(
-                    f"Finding block metadata length mismatch in {descriptor['parquet_path']}: "
-                    f"metadata={block_length} sequence={len(block['dna_sequence'])}"
-                )
-            offset = actual_meta.start - start
-            stop = offset + block_length
+            block = self._checked_block(descriptor, expected_meta)
+            offset = expected_meta.start - start
+            stop = expected_meta.end - start
             sequence_buffer[offset:stop] = block["dna_sequence"].encode("ascii")
             targets[offset:stop] = block["targets"]
-            expected_start = actual_meta.end
+            expected_start = expected_meta.end
             del block
         if expected_start != end:
             raise RuntimeError(f"Finding chromosome assembly ended at {expected_start}, expected {end} for {key}")
@@ -1467,7 +1497,6 @@ class FindingChromosomeStore:
         return assembled
 
     def get_slice(self, key: Tuple[str, str], rel_start: int, rel_end: int) -> Tuple[str, np.ndarray, ParsedMetadata, int]:
-        chromosome = self._assemble(key)
         start, end, chrom_length = self.spans[key]
         if rel_start < 0 or rel_end > end - start or rel_end <= rel_start:
             raise RuntimeError(f"Invalid finding window [{rel_start}, {rel_end}) for {key}")
@@ -1477,12 +1506,13 @@ class FindingChromosomeStore:
             genome=key[0], chrom=key[1], start=absolute_start, end=absolute_end,
             chrom_length=chrom_length, strand="+",
         )
-        return (
-            chromosome["dna_sequence"][rel_start:rel_end],
-            chromosome["targets"][rel_start:rel_end],
-            metadata,
-            0,
-        )
+        if self.window_reads:
+            dna, targets = self._read_window(key, absolute_start, absolute_end)
+        else:
+            chromosome = self._assemble(key)
+            dna = chromosome["dna_sequence"][rel_start:rel_end]
+            targets = chromosome["targets"][rel_start:rel_end]
+        return dna, targets, metadata, 0
 
 def load_dataset_auto(cfg: Dict[str, Any]) -> HFDataset:
     path = cfg["path"]
@@ -1936,7 +1966,8 @@ class GenatatorDataset(torch.utils.data.Dataset):
 
         if task.startswith("finding") and not self.prewindowed:
             groups = load_finding_parquet_groups(cfg)
-            self.finding_store = FindingChromosomeStore(groups, self.target_indices)
+            self.finding_store = FindingChromosomeStore(groups, self.target_indices,
+                                                        window_reads=bool(cfg.get("finding_window_reads", False)))
             self.target_indices = list(range(len(self.target_indices)))
             self.raw = None
             self.row_indices: List[int] = []

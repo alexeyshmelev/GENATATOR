@@ -1,0 +1,127 @@
+{
+  "seed": 42,
+  "model": {
+    "variant": "bos_decoder",
+    "encoder": "amt",
+    "backbone_path": "AIRI-Institute/moderngena-large",
+    "tokenizer_path": "AIRI-Institute/moderngena-large",
+    "allow_unsafe_torch_load_with_torch_lt_2_6": true,
+    "encoder_context": 22222,
+    "amt": {
+      "amt_repo_id": "irodkin/armt-neox-tiny",
+      "d_mem": 64,
+      "num_mem_tokens": 20,
+      "segment_size": 8172,
+      "use_denom": true
+    },
+    "unet_chunk_size": 8192,
+    "decoder": {
+      "context": 512,
+      "num_attention_heads": 4,
+      "intermediate_size": 3072,
+      "reference_only_supervision": true
+    }
+  },
+  "train": {
+    "finding": {
+      "path": "AIRI-Institute/genatator-gene-finding-dataset",
+      "split": "train",
+      "genomes": [],
+      "chromosomes": [],
+      "overlap": 0.5,
+      "target_group": "primary",
+      "max_bpe_tokens": 22222,
+      "average_bpe_token_length": 9.0,
+      "revision": "30864ff3afc0c7bf0030cc4734f3511bb376960a",
+      "finding_window_reads": true
+    },
+    "segmentation": {
+      "path": "AIRI-Institute/genatator-gene-segmentation-dataset",
+      "config_name": "train-multi-specie",
+      "split": "train",
+      "genomes": [],
+      "chromosomes": [],
+      "crop_margin": 500,
+      "loader": "direct_parquet",
+      "parquet_batch_size": 64,
+      "max_bpe_tokens": 22222,
+      "average_bpe_token_length": 9.0,
+      "random_crop": false,
+      "revision": "3cf4012e0c31cc1af4a93bbc91df694710658523"
+    }
+  },
+  "validation": {
+    "finding": {
+      "path": "AIRI-Institute/genatator-gene-finding-dataset",
+      "split": "validation",
+      "genomes": [
+        "hg38"
+      ],
+      "chromosomes": [
+        "chr20"
+      ],
+      "overlap": 0.5,
+      "target_group": "primary",
+      "max_bpe_tokens": 22222,
+      "average_bpe_token_length": 9.0,
+      "revision": "30864ff3afc0c7bf0030cc4734f3511bb376960a"
+    },
+    "segmentation": {
+      "path": "AIRI-Institute/genatator-gene-segmentation-dataset",
+      "config_name": "val-human",
+      "split": "validation",
+      "genomes": [
+        "GCF_009914755.1"
+      ],
+      "chromosomes": [
+        "NC_060944.1"
+      ],
+      "crop_margin": 500,
+      "loader": "direct_parquet",
+      "parquet_batch_size": 64,
+      "max_bpe_tokens": 22222,
+      "average_bpe_token_length": 9.0,
+      "random_crop": false,
+      "revision": "3cf4012e0c31cc1af4a93bbc91df694710658523"
+    }
+  },
+  "training": {
+    "max_steps": 500000,
+    "per_device_train_batch_size": 1,
+    "per_device_eval_batch_size": 1,
+    "max_grad_norm": 1.0,
+    "weight_decay": 0.0001,
+    "warmup_steps": 1000,
+    "lr_scheduler_type": "constant_with_warmup",
+    "logging_steps": 100,
+    "eval_steps": 5000,
+    "save_steps": 5000,
+    "bf16": true,
+    "fp16": false,
+    "resume_from_checkpoint": null,
+    "automatic_restart": true,
+    "patience": 25,
+    "output_dir": "runs/joint_models/large_amt_multispecies_200k/bos_decoder-baseline",
+    "device": "cuda",
+    "gradient_accumulation_steps": 2,
+    "learning_rate": 5e-05,
+    "metric_for_best_model": "segmentation/interval_f1_exon",
+    "dataloader_num_workers": 3
+  },
+  "nash_mtl": {
+    "enabled": false
+  },
+  "inference": {
+    "mode": -1,
+    "batch_size": 1,
+    "top_k": 1,
+    "splice_site_threshold": 0.5,
+    "device": "cuda",
+    "bf16": true,
+    "checkpoint_path": null,
+    "output_gff": "runs/joint_models/large_amt_multispecies_200k/bos_decoder-baseline/evaluation/prediction.gff",
+    "output_types": "runs/joint_models/large_amt_multispecies_200k/bos_decoder-baseline/evaluation/transcript_types.json",
+    "metrics_json": "runs/joint_models/large_amt_multispecies_200k/bos_decoder-baseline/evaluation/metrics.json",
+    "true_gff": null
+  }
+}

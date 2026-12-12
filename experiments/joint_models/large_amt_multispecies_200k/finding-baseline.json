@@ -1,0 +1,88 @@
+{
+  "seed": 42,
+  "model": {
+    "variant": "finding",
+    "encoder": "amt",
+    "backbone_path": "AIRI-Institute/moderngena-large",
+    "tokenizer_path": "AIRI-Institute/moderngena-large",
+    "allow_unsafe_torch_load_with_torch_lt_2_6": true,
+    "encoder_context": 22222,
+    "amt": {
+      "amt_repo_id": "irodkin/armt-neox-tiny",
+      "d_mem": 64,
+      "num_mem_tokens": 20,
+      "segment_size": 8172,
+      "use_denom": true
+    }
+  },
+  "train": {
+    "finding": {
+      "path": "AIRI-Institute/genatator-gene-finding-dataset",
+      "split": "train",
+      "genomes": [],
+      "chromosomes": [],
+      "overlap": 0.5,
+      "target_group": "primary",
+      "max_bpe_tokens": 22222,
+      "average_bpe_token_length": 9.0,
+      "revision": "30864ff3afc0c7bf0030cc4734f3511bb376960a",
+      "finding_window_reads": true
+    }
+  },
+  "validation": {
+    "finding": {
+      "path": "AIRI-Institute/genatator-gene-finding-dataset",
+      "split": "validation",
+      "genomes": [
+        "hg38"
+      ],
+      "chromosomes": [
+        "chr20"
+      ],
+      "overlap": 0.5,
+      "target_group": "primary",
+      "max_bpe_tokens": 22222,
+      "average_bpe_token_length": 9.0,
+      "revision": "30864ff3afc0c7bf0030cc4734f3511bb376960a"
+    }
+  },
+  "training": {
+    "max_steps": 500000,
+    "per_device_train_batch_size": 1,
+    "per_device_eval_batch_size": 1,
+    "max_grad_norm": 1.0,
+    "weight_decay": 0.0,
+    "warmup_steps": 1000,
+    "lr_scheduler_type": "constant_with_warmup",
+    "logging_steps": 100,
+    "eval_steps": 2500,
+    "save_steps": 2500,
+    "bf16": true,
+    "fp16": false,
+    "resume_from_checkpoint": null,
+    "automatic_restart": true,
+    "patience": 30,
+    "output_dir": "runs/joint_models/large_amt_multispecies_200k/finding-baseline",
+    "device": "cuda",
+    "gradient_accumulation_steps": 1,
+    "learning_rate": 1e-05,
+    "metric_for_best_model": "finding/mean_roc_auc",
+    "dataloader_num_workers": 3
+  },
+  "nash_mtl": {
+    "enabled": false
+  },
+  "inference": {
+    "mode": 0,
+    "batch_size": 1,
+    "top_k": 1,
+    "splice_site_threshold": 0.5,
+    "device": "cuda",
+    "bf16": true,
+    "checkpoint_path": null,
+    "output_gff": "runs/joint_models/large_amt_multispecies_200k/finding-baseline/evaluation/prediction.gff",
+    "output_types": "runs/joint_models/large_amt_multispecies_200k/finding-baseline/evaluation/transcript_types.json",
+    "metrics_json": "runs/joint_models/large_amt_multispecies_200k/finding-baseline/evaluation/metrics.json",
+    "true_gff": null
+  }
+}

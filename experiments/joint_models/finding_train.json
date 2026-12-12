@@ -75,7 +75,7 @@
   "inference": {
     "mode": 0,
     "batch_size": 1,
-    "top_k": 2,
+    "top_k": 1,
     "splice_site_threshold": 0.5,
     "device": "cuda",
     "bf16": true,

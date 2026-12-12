@@ -8,7 +8,6 @@ from transformers.models.modernbert.modeling_modernbert import apply_rotary_unpa
 
 from genatator_core.amt_models import AMTTokenClassifier
 from genatator_core.backbones import HiddenStateBackbone
-from genatator_core.model_builders import default_amt_segment_size
 
 
 @contextmanager
@@ -47,13 +46,16 @@ class JointEncoder(nn.Module):
         elif self.kind == "amt":
             params = dict(config["amt"])
             memory_tokens = params["num_mem_tokens"]
-            if params["segment_size"] > default_amt_segment_size("moderngena", memory_tokens):
-                raise ValueError("AMT data and memory tokens exceed the native ModernGENA segment context")
+            segment_positions = params["segment_size"] + memory_tokens
+            if segment_positions > 8192:
+                raise ValueError("A joint ModernGENA segment supports up to 8,192 positions including memory")
             repo = params.pop("amt_repo_id")
             self.backbone = AMTTokenClassifier(
                 backbone, "moderngena", 5, trust_remote_code=trust, amt_repo_id=repo,
                 allow_unsafe_torch_load=allow_legacy, encoder_only=True, **params,
             )
+            if segment_positions > self.backbone.encoder_config.max_position_embeddings:
+                self.backbone.encoder_config.max_position_embeddings = segment_positions
         else:
             raise ValueError(f"Unsupported joint encoder {self.kind!r}")
         self.hidden_size = self.backbone.hidden_size

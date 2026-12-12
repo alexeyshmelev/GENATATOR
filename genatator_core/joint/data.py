@@ -1,4 +1,4 @@
-"""Joint index over the native human finding and transcript datasets."""
+"""Joint index over the native finding and transcript datasets."""
 
 from collections import defaultdict
 from dataclasses import dataclass, replace
@@ -51,9 +51,13 @@ def _manifest(paths):
     return manifest
 
 
-def _human_config(config, allowed, context):
+def _dataset_genomes(config, allowed, context):
     genomes = set(config.get("genomes", []))
-    if not genomes or not genomes <= allowed:
+    # Only an explicit empty training filter selects the multispecies split.
+    multispecies = config.get("split") == "train" and config.get("genomes") == [] and (
+        context == "Finding" or config.get("config_name") == "train-multi-specie"
+    )
+    if not multispecies and (not genomes or not genomes <= allowed):
         raise ValueError(f"{context} requires an explicit verified human assembly filter, got {sorted(genomes)}")
     if config.get("reverse_complement") or config.get("random_crop"):
         raise ValueError(f"{context} requires forward DNA and stable crops")
@@ -137,12 +141,16 @@ def training_span(group, config, tokenizer, nucleotide_tokenizer):
 def materialize_groups(index, allowed):
     groups = defaultdict(list)
     counters = defaultdict(int)
-    by_group = groupby(enumerate(index.selected_indices), key=lambda entry: (int(entry[1][0]), int(entry[1][1])))
-    for (file_index, row_group), entries in by_group:
-        rows = pq.ParquetFile(index.files[file_index]).read_row_group(row_group, columns=["metadata"])["metadata"]
-        for index_row, (_, _, row) in entries:
-            meta = parse_metadata(rows[int(row)].as_py())
-            if meta.genome not in allowed or meta.strand not in ("+", "-") or not meta.chrom or not 1 <= meta.start <= meta.end:
+    by_file = groupby(enumerate(index.selected_indices), key=lambda entry: int(entry[1][0]))
+    for file_index, entries in by_file:
+        # The native transcript cache guarantees one row per row group.
+        with pq.ParquetFile(index.files[file_index]) as parquet:
+            rows = parquet.read(columns=["metadata"], use_threads=False)["metadata"]
+        for index_row, (_, row_group, row) in entries:
+            if row != 0:
+                raise ValueError("Joint index requires one cached transcript per row group")
+            meta = parse_metadata(rows[int(row_group)].as_py())
+            if not meta.genome or (allowed and meta.genome not in allowed) or meta.strand not in ("+", "-") or not meta.chrom or not 1 <= meta.start <= meta.end:
                 raise ValueError(f"Unexpected segmentation assembly, strand or coordinates: {meta}")
             identity = meta.gene_id or meta.transcript_id
             if not identity:
@@ -214,7 +222,7 @@ def _validated_index(cache, fingerprint, finding, raw):
 
 def _select_remote_finding_files(config, assemblies):
     ref = config["path"]
-    if is_local(ref) or config.get("data_files") or ref != "AIRI-Institute/genatator-gene-finding-dataset":
+    if not assemblies or is_local(ref) or config.get("data_files") or ref != "AIRI-Institute/genatator-gene-finding-dataset":
         return
     files = _repo_parquet_files(ref, config)
     descriptors = [Path(name).stem.split("__", maxsplit=2) for name in files]
@@ -235,20 +243,20 @@ def datasets_from_config(config, tokenizer, nucleotide_tokenizer, *, finding_onl
     finding_config = None
     if not segmentation_only:
         finding_config = dict(config["finding"], model_family="bpe")
-        finding_assemblies = _human_config(finding_config, HUMAN_FINDING, "Finding")
+        finding_assemblies = _dataset_genomes(finding_config, HUMAN_FINDING, "Finding")
         targets = channel_indices("finding_edge", finding_config) + channel_indices("finding_region", finding_config)
         finding_config["target_indices"] = targets
         _select_remote_finding_files(finding_config, finding_assemblies)
         finding = GenatatorDataset(finding_config, "finding_edge", tokenizer, for_inference=True)
         found = {key[0] for key in finding.finding_window_groups}
-        if not found or not found <= finding_assemblies:
+        if not found or (finding_assemblies and not found <= finding_assemblies):
             raise ValueError(f"Finding loader selected unexpected assemblies {sorted(found)}")
         logger.info("Verified finding assemblies %s across %d windows", sorted(found), len(finding))
 
     segmentation_config = config.get("segmentation") if not finding_only else None
     raw, allowed = None, None
     if not finding_only:
-        allowed = _human_config(segmentation_config, HUMAN_SEGMENTATION, "Segmentation")
+        allowed = _dataset_genomes(segmentation_config, HUMAN_SEGMENTATION, "Segmentation")
         raw = load_dataset_auto(dict(segmentation_config, _task="segmentation"))
         if not isinstance(raw, DirectParquetTranscriptIndex) or not len(raw):
             raise ValueError("Joint segmentation requires the native direct parquet index and labeled transcripts")

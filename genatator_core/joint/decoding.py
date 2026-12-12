@@ -13,6 +13,7 @@ logger = logging.getLogger(__name__)
 
 def prediction_settings(config):
     settings = dict(config["inference"])
+    settings.setdefault("top_k", 1)
     if int(settings.get("batch_size", 1)) != 1:
         raise ValueError("Joint inference requires batch size one")
     if int(settings["top_k"]) < 1:

@@ -1,11 +1,9 @@
 from __future__ import annotations
 
-from functools import lru_cache
 from typing import Any, Callable, Dict, Sequence
 
-import evaluate
 import numpy as np
-from sklearn.metrics import average_precision_score, roc_auc_score
+from sklearn.metrics import accuracy_score, average_precision_score, roc_auc_score
 
 from .intervals import f1_from_counts, interval_counts
 from .segmentation_decoding import (
@@ -227,11 +225,6 @@ def segmentation_interval_metrics(eval_pred: Any) -> Dict[str, float]:
     return metrics
 
 
-@lru_cache(maxsize=1)
-def _accuracy_metric():
-    return evaluate.load("accuracy")
-
-
 def transcript_type_accuracy(eval_pred: Any) -> Dict[str, float]:
     logits = _pred_array(eval_pred.predictions).reshape(-1)
     label_ids = eval_pred.label_ids
@@ -249,11 +242,7 @@ def transcript_type_accuracy(eval_pred: Any) -> Dict[str, float]:
             f"Transcript-type prediction/reference shape mismatch: "
             f"predictions={predictions.shape} references={references.shape}"
         )
-    result = _accuracy_metric().compute(
-        predictions=predictions,
-        references=references,
-    )
-    return {"accuracy": float(result["accuracy"])}
+    return {"accuracy": float(accuracy_score(references, predictions))}
 
 
 def metric_for_task(task: str) -> Callable[[Any], Dict[str, float]]:

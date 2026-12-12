@@ -25,6 +25,7 @@ from genatator_core.utils import set_seed
 from .data import datasets_from_config, training_span
 from .infer import prediction_settings
 from .nash import JointGradients
+from .prefetch import JointBatchLoader, JointSamples
 from .sampling import JointSampler
 from .validation import tensor_batch, validate
 
@@ -180,6 +181,12 @@ def train(config, path):
         # Model initialization is identical on each replica. Dropout RNG is per rank.
         set_seed(seed + rank)
 
+    workers = int(options.get("dataloader_num_workers", 0))
+    loader = None
+    if workers:
+        samples = JointSamples(finding, segmentation, config["train"], tokenizer, nucleotide)
+        loader = JointBatchLoader(sampler, samples, device, workers, int(options.get("dataloader_prefetch_factor", 1)))
+        logger.info("Preparing joint samples with %d CPU workers per rank", workers)
     try:
         for step in range(state["global_step"] + 1, int(options["max_steps"]) + 1):
             start = time.perf_counter()
@@ -187,14 +194,18 @@ def train(config, path):
             optimizer.zero_grad(set_to_none=True)
             gradients = JointGradients(model, model.objectives, enabled=config["nash_mtl"]["enabled"])
             decoder_positions = 0
-            for source, index in sampler.update():
+            examples = loader.next_batch() if loader is not None else sampler.update()
+            for source, item in examples:
                 if source == "finding":
-                    batch = tensor_batch(finding[index], device)
+                    batch = item if loader is not None else tensor_batch(finding[item], device)
                     with torch.autocast(device.type, dtype=torch.bfloat16, enabled=bool(options["bf16"])):
                         output = model.finding(batch)
                         losses = model.finding_losses(output, batch)
                 else:
-                    group, tokens = training_span(segmentation[index], config["train"]["segmentation"], tokenizer, nucleotide)
+                    if loader is not None:
+                        group, tokens = item
+                    else:
+                        group, tokens = training_span(segmentation[item], config["train"]["segmentation"], tokenizer, nucleotide)
                     with torch.autocast(device.type, dtype=torch.bfloat16, enabled=bool(options["bf16"])):
                         output = model.span(tokens, allow_long=False)
                         supervised = model.segmentation_losses(output, group, settings["splice_site_threshold"])
@@ -240,6 +251,8 @@ def train(config, path):
             if stop:
                 break
     finally:
+        if loader is not None:
+            loader.close(drain=False)
         if writer:
             writer.close()
         if dist.is_initialized():
