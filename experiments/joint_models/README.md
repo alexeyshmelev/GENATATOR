@@ -1,137 +1,92 @@
-# Joint ModernGENA models
+# Joint ModernGENA experiments
 
-Train one configuration from the repository root:
+One encoder predicts transcript boundaries and intragenic coverage. A full model reuses that encoder on each candidate span to classify the transcript and assemble exon chains. All commands below run from the [repository root](../../README.md#installation).
 
-```bash
-python -m genatator_core.joint.train --config experiments/joint_models/junction_train.json
-python -m genatator_core.joint.train --config experiments/joint_models/bos_decoder_train.json
-python -m genatator_core.joint.train --config experiments/joint_models/prefix_decoder_train.json
-python -m genatator_core.joint.train --config experiments/joint_models/finding_train.json
-```
+## Choose a configuration
 
-For distributed runs, launch the same module through
-`torchrun --standalone --nproc_per_node=<ranks> --module`. Each GPU processes
-one encoder sample per microbatch. The three full models alternate shuffled
-finding and segmentation examples. Two microbatches per rank give an equal
-global mixture in each update for any world size. The finding-only model
-samples finding windows. Checkpoints retain the optimizer, scheduler, sampler
-and rank-specific RNG states. Resume with
-`--resume-from-checkpoint /path/to/checkpoint-N` and the same data,
-accumulation and world size.
+| `model.variant` | Output | Human Base | Multispecies Large AMT |
+| --- | --- | --- | --- |
+| `finding` | Two finding heads only | [Train](finding_train.json) | [Baseline](large_amt_multispecies_200k/finding-baseline.json) · [Nash](large_amt_multispecies_200k/finding-nash.json) |
+| `junction` | Full annotation with donor–acceptor scoring | [Train](junction_train.json) | [Baseline](large_amt_multispecies_200k/junction-baseline.json) · [Nash](large_amt_multispecies_200k/junction-nash.json) |
+| `bos_decoder` | Full annotation with a next-exon pointer starting from BOS | [Train](bos_decoder_train.json) | [Baseline](large_amt_multispecies_200k/bos_decoder-baseline.json) · [Nash](large_amt_multispecies_200k/bos_decoder-nash.json) |
+| `prefix_decoder` | Full annotation with a candidate prefix before generation | [Train](prefix_decoder_train.json) | [Baseline](large_amt_multispecies_200k/prefix_decoder-baseline.json) · [Nash](large_amt_multispecies_200k/prefix_decoder-nash.json) |
 
-The full configs use a learning rate of 5e-5 and select checkpoints by exon
-interval F1. The finding config uses the finding baseline's learning rate
-of 1e-5 and selects by the mean ROC-AUC across its six channels. All four
-enable Nash-MTL. The solver uses the Nash bargaining equation on globally
-averaged per-task encoder gradients. The head-specific gradients are ordinary
-gradients of the per-task means. With `nash_mtl.enabled=false`, the shared
-encoder uses their unweighted sum. The log records the encoder scales and
-reports a fallback if the bargaining equation cannot be solved. This does
-not change the class balance inside a task.
-
-All four default to plain ModernGENA Base. Set both `backbone_path` and
-`tokenizer_path` to the corresponding ModernGENA Large checkpoint to use
-Large. Switch `model.encoder` to `amt` for the native recurrent wrapper.
-A plain call has up to 8,192 BPE positions including framing tokens.
-AMT uses 1,004 data positions plus 20 memory positions per full segment.
-Training uses the existing first-window segmentation crop and supervises
-complete reference exons in that window for the pointer loss. Site and
-filling supervision still uses the annotated boundaries and exonic bases
-visible in the crop.
-
-The human segmentation split retains all isoforms. It does not apply the
-representative-only status filter. The dataset's one-based inclusive span
-metadata is converted to the zero-based half-open coordinates used by joint
-inference and GFF generation.
-
-The decoder variants use four causal Gemma 2 layers at width 768. The BOS
-decoder starts with 512 positions, and the candidate-prefix decoder starts
-with 1,024 positions. BOS predicts the first exon in the BOS variant.
-GEN predicts the first exon after the candidate prefix in the prefix variant.
-Both average the supervised steps of each isoform, then average the isoforms
-in the group. The config field `model.decoder.context` controls the position
-budget. If the full prefix and history cannot fit, the run reports the
-overflow.
-
-## Whole-genome inference from FASTA
-
-Run from the GENATATOR checkout in its installed environment with a local
-joint checkpoint and the generated evaluation config.
+The human configs use a plain encoder and Nash-MTL. Each Large pair changes only `nash_mtl.enabled` and output paths. The encoder, data and training schedule match within a pair.
 
 ```bash
-python -m genatator_core.joint.genome \
-  --config /path/to/checkpoint/evaluation_config.json \
-  --fasta /path/to/assembly.fa \
-  --output-dir /path/to/annotation-run
+torchrun --standalone --nproc-per-node=8 --module genatator_core.joint.train \
+  --config experiments/joint_models/large_amt_multispecies_200k/prefix_decoder-nash.json
 ```
 
-For parallel inference, use one process per GPU.
+The Large runs requested 8 GPUs, 40 CPUs and 1,500,000 MiB of host RAM per experiment. These are launch settings. The training JSON controls the model and data. For a single GPU use `python -m genatator_core.joint.train --config ...`. Changing the rank count changes the global batch.
+
+### Encoder and data
+
+| Setting | Human Base | Multispecies Large AMT |
+| --- | --- | --- |
+| `model.encoder` | `plain` | `amt` |
+| `model.encoder_context` and all train/validation `max_bpe_tokens` | 8,192 BPE positions | 22,222 BPE positions |
+| `model.amt.segment_size` + `num_mem_tokens` | Inactive | 8,172 data + 20 memory = 8,192 positions |
+| `model.unet_chunk_size` | 8,192 nucleotides | 8,192 nucleotides |
+| Training filters | Human finding and `train-human` transcripts | All training assemblies and `train-multi-specie` transcripts |
+| Validation filters | Human chr20 | Same human chr20 splits |
+
+**Window length.** Set every training and validation token limit to the same value as `model.encoder_context`. With `average_bpe_token_length: 9.0`, 22,222 × 9 gives a nominal 199,998 bases. Actual coverage depends on tokenization. AMT carries memory across segments. The per-segment sum cannot exceed 8,192. `d_mem` sets the memory projection size and `use_denom` controls normalization.
+
+**Assemblies.** Finding validation uses `hg38` / `chr20`. Transcript validation uses `val-human` on `GCF_009914755.1` / `NC_060944.1`. The two assemblies have different coordinates. Joint multispecies training requires an explicit `genomes: []` on the training split. Keep the validation filters explicit. The transcript loader groups isoforms by locus and retains all statuses.
+
+**Offline replication.** Dataset revisions are in the JSON. For the original Large AMT model snapshots, use [ModernGENA Large](https://huggingface.co/AIRI-Institute/moderngena-large/tree/01de8202d4cf5e79d87d3e4f71f3e51ae923392b) for both `model.backbone_path` and `model.tokenizer_path`, and [ARMT](https://huggingface.co/irodkin/armt-neox-tiny/tree/17666956c85daed01ab450022298788b05e97223) for `model.amt.amt_repo_id`. The checked-in configs use Hub IDs. To pin those exact model revisions, supply local snapshot directories.
+
+### Training and validation
+
+- **Sampling.** The finding model sees only finding windows. Full models alternate shuffled finding windows and transcript groups across the global update. With eight ranks and two accumulation steps there are eight examples of each kind per update. Each example contributes losses only for its own tasks. The sampler avoids duplicate indices within an update.
+- **Loading.** The Large configs enable `train.finding.finding_window_reads` to read only intersecting Parquet blocks. `training.dataloader_num_workers` sets CPU workers per rank (zero for synchronous loading). `dataloader_prefetch_factor` defaults to one batch per worker. Checkpoints track consumed assignments.
+- **Nash-MTL.** When enabled, the solver weights globally averaged task gradients on the shared encoder. Head-specific gradients use ordinary task means. Disabling Nash-MTL sums the encoder gradients. The trainer logs a fallback when the solver cannot find weights.
+- **Selection.** Finding uses a learning rate of 1e-5 and `finding/mean_roc_auc` across six channels. Full models use 5e-5 and `segmentation/interval_f1_exon`. The latter compares exact exon intervals inside supplied spans. Filling F1 instead compares contiguous runs of predicted exonic bases.
+- **Restart.** Use the [run and checkpoint rules](../../README.md#outputs-and-restart). Resume with the same rank count, accumulation and dataset fingerprints. Each checkpoint stores the model, optimizer, scheduler, sampler and per-rank random states.
+
+### What the decoder sees
+
+Training and validation crop each transcript group to the first encoder window. The pointer loss uses complete reference exons in that window. Splice-site and exon-filling supervision use the visible annotation.
+
+Both pointer decoders use four Gemma 2 layers of width 768. `model.decoder.context` budgets 512 positions for BOS or 1,024 for the prefix model. The latter must fit the candidate list, framing and exon history. `num_attention_heads` and `intermediate_size` set attention heads and feed-forward width.
+
+With `model.decoder.reference_only_supervision: true` (Large AMT), the training and validation pointer table contains reference exons only. When false or omitted (human Base), the table combines predicted candidates with any missing reference exons. Both use teacher forcing. **Decoder validation F1 is conditional on reference history and candidates.** Junction validation uses the highest-ranked chain from predicted sites inside the supplied span.
+
+## Evaluation and inference
+
+For a new assembly, use [FASTA to GFF3](../../README.md#annotate-a-fasta-file). For a configured dataset, use the generated evaluation JSON. The checked-in `*_infer.json` templates match the Base models and need `--checkpoint`. Keep separate output paths when comparing modes.
 
 ```bash
-torchrun --standalone --nproc-per-node=4 --module genatator_core.joint.genome \
-  --config /path/to/checkpoint/evaluation_config.json \
-  --fasta /path/to/assembly.fa \
-  --output-dir /path/to/annotation-run
+python -m genatator_core.joint.infer --config /path/to/run/evaluation_config.json --mode 2
 ```
 
-Both finding heads run in a single forward pass for each overlapping window.
-The pipeline reconstructs the six channels in window order, then averages
-forward and reverse-complement scores with strand channels exchanged.
-FFT smoothing, peak pairing, and intragenic filtering produce candidate spans.
-The finding-only model writes those spans to GFF3. The other models reuse the
-same resident checkpoint on each retained span for transcript typing, predicted
-splice-site and exon-filling candidates, and free-running exon assembly. The
-existing CDS heuristic annotates mRNA chains. Each mode uses its existing peak
-and boundary convention. Finding-only defaults to 0.15 prominence and full
-annotation defaults to 0.10. The default region filter requires 99% coverage
-above 0.5. Generated config overrides still apply.
+| `inference.mode` or `--mode` | Input | Result |
+| --- | --- | --- |
+| `-1` | Labeled chromosome windows | Finding, then full annotation on predicted spans |
+| `0` | Labeled chromosome windows | Candidate intervals and finding metrics. The only supported mode for `finding` |
+| `1` | Supplied transcript groups | Type predictions in `output_types` and accuracy |
+| `2` | Supplied transcript groups | Generated exon chains and heuristic CDS in `output_gff` |
 
-The output directory contains the GFF3, input hashes, a run summary, and
-chromosome-level probability arrays. Per-window and per-span results are saved
-atomically. Rerunning the same configuration in the same directory resumes
-from those files. Supply a separate output directory when changing an input or
-setting. The summary records spans with no complete chain and spans that exceed
-the decoder's context. Finding-only inference accepts `--reference` to score
-per-channel ROC-AUC and average precision against exact sites and merged
-transcript spans from a same-assembly GFF.
+Both inference entry points accept `--checkpoint` to override `inference.checkpoint_path`. Keep `inference.batch_size` at 1. `inference.device` and `bf16` control inference execution. Dataset inference writes `metrics_json` and can score a GFF against `true_gff`. FASTA inference takes `--output-dir` and writes its own files. With a finding-only checkpoint, `--reference` adds per-channel ROC-AUC and average precision against a same-assembly GFF.
 
-## Inference on configured datasets
+**Free-running assembly.** Both paths use the model's own exon candidates. Plain long-span inference offsets rotary positions across successive windows. AMT uses its recurrent encoder. The model collects candidates across the span before assembly, predicts one type per span and calls the CDS heuristic for each mRNA chain.
 
-Use the generated `evaluation_config.json` in the run directory to evaluate
-the selected checkpoint. The matching checked-in `*_infer.json` can also be
-used with `--checkpoint`. Dataset sources and output paths can be set in
-either config.
+- `inference.splice_site_threshold` defaults to 0.5 and must be strictly between 0 and 1. All bases in a candidate exon must meet the fixed 0.5 filling cutoff.
+- `inference.top_k` is a positive integer, default **1**. It limits ranked chains per span. Junction search ranks sums of log junction probabilities, so a single-exon chain has score zero. Pointer models use beam search. A span may yield fewer chains, including none.
+- FASTA inference records spans without complete chains and decoder context overflows in the run summary. Check these counts when interpreting the GFF.
 
-```bash
-python -m genatator_core.joint.infer --config /path/to/evaluation_config.json --mode -1
-```
+## Finding parameters
 
-| Mode | Output |
-| --- | --- |
-| `-1` | Full annotation from chromosome windows and the same checkpoint's own exon candidates |
-| `0` | Joint edge and region finding, with the original peak and interval filtering |
-| `1` | Transcript type for each supplied span |
-| `2` | Generated exon chains and CDS calls for supplied spans |
+Set overrides in the top-level `postprocess` object. FASTA inference combines overlapping windows on both strands, swaps strand channels for the reverse complement, smooths boundary tracks with an FFT, pairs peaks and filters intervals by intragenic support. Dataset inference uses forward windows. The defaults differ by entry point.
 
-The finding-only model supports mode `0`. The default splice-site and exon
-filling thresholds are 0.5. Candidate exons need complete filling between
-their selected sites. In long plain inference, consecutive encoder windows
-keep continuous rotary positions. The native AMT wrapper carries recurrent
-memory across the span with its original positional behavior. In either
-case the model assembles exon candidates across the whole span before
-junction search or decoder generation.
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `low_pass_fraction` | 0.05 | Frequency cutoff for smoothing |
+| `peak_prominence` | 0.10 for full FASTA annotation, 0.15 for finding-only FASTA and dataset evaluation | Minimum prominence of a start or end peak |
+| `peak_distance`, `peak_height` | 50 bases, `null` | Minimum separation and optional minimum height |
+| `interval_window_size`, `max_pairs_per_seed` | 2,000,000 bases, 10 | Search range and pairing limit per seed |
+| `prob_threshold` | 0.5 | Intragenic probability must exceed this value for a base to count |
+| `zero_fraction_drop_threshold` | 0.01 | Maximum fraction without support. The default requires at least 99% supported bases. |
 
-The model predicts exon and intron structure and one transcript type per
-span. The repository CDS heuristic runs for each predicted mRNA chain.
-There are no learned UTR or CDS tracks. Decoder validation during training
-uses reference histories and reports how many reference exons were inserted
-into the candidate table. Its exon and heuristic CDS interval F1 are
-conditional on that supervision. Junction validation uses the highest-ranked
-chain from predicted sites in the supplied span. Filling F1 compares
-binary union runs. Splice-site ROC-AUC reports undefined channels when one
-class is absent.
-
-The junction search sums log junction probabilities and ranks complete
-chains exactly under that rule. A single-exon chain has an empty sum of zero,
-so it can rank ahead of a multi-exon chain. Decoder inference uses approximate
-beam search. The default `top_k` is 1 in both cases.
+Full FASTA annotation excludes the right peak from the span. Finding-only FASTA includes it. The [implementation](../../genatator_core/joint/genome_tracks.py) records the effective settings alongside the retained intervals.
