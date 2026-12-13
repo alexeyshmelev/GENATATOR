@@ -53,8 +53,12 @@ def _sum_across_ranks(parameters, gradients):
     used[list(gradients)] = 1
     dist.all_reduce(used, op=dist.ReduceOp.MAX)
     for index in used.nonzero().flatten().tolist():
-        if index not in gradients:
-            gradients[index] = torch.zeros_like(parameters[index], dtype=torch.float32)
+        # Autograd may return a strided view. Every rank must reduce the
+        # same logical elements in the same order, including absent tasks.
+        value = gradients.get(index)
+        if value is None:
+            value = torch.zeros_like(parameters[index], dtype=torch.float32, memory_format=torch.contiguous_format)
+        gradients[index] = value.contiguous()
         dist.all_reduce(gradients[index])
 
 

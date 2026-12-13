@@ -2,6 +2,7 @@
 
 import argparse
 import copy
+from datetime import timedelta
 import logging
 import os
 from pathlib import Path
@@ -22,7 +23,7 @@ from genatator_core.run_management import atomic_save_json, create_training_run
 from genatator_core.torch_compat import trusted_torch_load
 from genatator_core.utils import set_seed
 
-from .data import datasets_from_config, training_span
+from .data import datasets_from_config
 from .infer import prediction_settings
 from .nash import JointGradients
 from .prefetch import JointBatchLoader, JointSamples
@@ -39,9 +40,13 @@ def runtime(config):
     if device.type == "cuda":
         device = torch.device("cuda", int(os.environ.get("LOCAL_RANK", 0)))
         torch.cuda.set_device(device)
+    validation_group = None
     if world > 1:
-        dist.init_process_group("nccl" if device.type == "cuda" else "gloo")
-    return device, rank, world
+        timeout = timedelta(seconds=int(config.get("distributed_timeout_seconds", 7200)))
+        dist.init_process_group("nccl" if device.type == "cuda" else "gloo", timeout=timeout)
+        # Pool validation arrays on the host without allocating GPU staging buffers.
+        validation_group = dist.new_group(backend="gloo", timeout=timeout) if device.type == "cuda" else dist.group.WORLD
+    return device, rank, world, validation_group
 
 
 def rng_state(device):
@@ -188,7 +193,7 @@ def train(config, path):
         raise ValueError("nash_mtl.enabled must be a Boolean")
     if not isinstance(options.get("checkpoint_unet_chunks", False), bool):
         raise ValueError("training.checkpoint_unet_chunks must be a Boolean")
-    device, rank, world = runtime(options)
+    device, rank, world, validation_group = runtime(options)
     seed = int(config["seed"])
     set_seed(seed)
     settings = prediction_settings(config)
@@ -260,8 +265,13 @@ def train(config, path):
 
             evaluated = step % options["eval_steps"] == 0 or step == options["max_steps"]
             stop = False
+            if evaluated:
+                logger.info("Starting validation at step %d on rank %d of %d", step, rank, world)
+                metrics = validate(
+                    model, (val_finding, val_segmentation), config["validation"], tokenizer,
+                    nucleotide, device, settings, group=validation_group,
+                )
             if evaluated and rank == 0:
-                metrics = validate(model, (val_finding, val_segmentation), config["validation"], tokenizer, nucleotide, device, settings)
                 log_scalars(writer, "validation", metrics, step)
                 atomic_save_json(metrics, directory / "validation" / f"step-{step}.json")
                 metric = metrics[options["metric_for_best_model"]]

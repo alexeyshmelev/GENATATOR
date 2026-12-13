@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import torch
+import torch.distributed as dist
 
 from genatator_core.cds_heuristic import infer_cds_with_benchmark_heuristic
 from genatator_core.intervals import f1_from_counts, interval_counts
@@ -48,13 +49,17 @@ def type_metrics(logits, targets):
     return transcript_type_accuracy(SimpleNamespace(predictions=np.array(logits), label_ids=np.array(targets)))
 
 
+def _empty_counts():
+    return np.zeros(3, dtype=np.int64)
+
+
 class ValidationMetrics:
     def __init__(self):
         self.finding_scores = defaultdict(list)
         self.finding_labels = defaultdict(list)
         self.sites = [[] for _ in SITE_NAMES]
         self.site_targets = [[] for _ in SITE_NAMES]
-        self.counts = defaultdict(lambda: np.zeros(3, dtype=np.int64))
+        self.counts = defaultdict(_empty_counts)
         self.transcript_types = []
         self.transcript_type_targets = []
         self.losses = defaultdict(list)
@@ -109,6 +114,23 @@ class ValidationMetrics:
                     label_track(actual, length), label_track(predicted, length),
                 )
 
+    def merge(self, other):
+        """Pool observations in dataset order before computing any AUC or F1."""
+        for field in ("finding_scores", "finding_labels", "losses"):
+            for name, values in getattr(other, field).items():
+                getattr(self, field)[name].extend(values)
+        for field in ("sites", "site_targets"):
+            for dest, values in zip(getattr(self, field), getattr(other, field), strict=True):
+                dest.extend(values)
+        for name, counts in other.counts.items():
+            self.counts[name] += counts
+        self.transcript_types.extend(other.transcript_types)
+        self.transcript_type_targets.extend(other.transcript_type_targets)
+        self.inserted += other.inserted
+        self.cropped += other.cropped
+        self.chain_count += other.chain_count
+        self.decoder_geometry = [max(a, b) for a, b in zip(self.decoder_geometry, other.decoder_geometry, strict=True)]
+
     def result(self):
         result = {f"loss/{name}": float(np.mean(values)) for name, values in self.losses.items()}
         for name, calculate in (("edge", finding_edge_pr_auc_metrics), ("region", finding_region_pr_auc_metrics)):
@@ -145,12 +167,19 @@ class ValidationMetrics:
         return result
 
 
+def _shard(dataset, rank, world):
+    """Disjoint contiguous slices. Never pad with a repeated validation example."""
+    for index in range(len(dataset) * rank // world, len(dataset) * (rank + 1) // world):
+        yield dataset[index]
+
+
 @torch.no_grad()
-def validate(model, datasets, dataset_config, tokenizer, nucleotide, device, settings):
+def validate(model, datasets, dataset_config, tokenizer, nucleotide, device, settings, *, group=None):
+    rank, world = (dist.get_rank(group), dist.get_world_size(group)) if group is not None else (0, 1)
     metrics = ValidationMetrics()
     finding, segmentation = datasets
     model.eval()
-    for item in finding:
+    for item in _shard(finding, rank, world):
         batch = tensor_batch(item, device)
         with torch.autocast(device.type, dtype=torch.bfloat16, enabled=settings["bf16"]):
             outputs = model.finding(batch)
@@ -158,10 +187,18 @@ def validate(model, datasets, dataset_config, tokenizer, nucleotide, device, set
         metrics.add_finding(outputs, batch)
     finding.release_finding_cache()
     if segmentation is not None:
-        for group in segmentation:
-            cropped, tokens = training_span(group, dataset_config["segmentation"], tokenizer, nucleotide)
+        for span in _shard(segmentation, rank, world):
+            cropped, tokens = training_span(span, dataset_config["segmentation"], tokenizer, nucleotide)
             with torch.autocast(device.type, dtype=torch.bfloat16, enabled=settings["bf16"]):
                 output = model.span(tokens, allow_long=False)
                 supervised = model.segmentation_losses(output, cropped, settings["splice_site_threshold"])
                 metrics.add_segmentation(model, output, supervised, cropped, settings["splice_site_threshold"], settings["top_k"])
+    if world > 1:
+        shards = [None] * world if rank == 0 else None
+        dist.gather_object(metrics, shards, dst=0, group=group)
+        if rank != 0:
+            return None
+        metrics = shards[0]
+        for shard in shards[1:]:
+            metrics.merge(shard)
     return metrics.result()
