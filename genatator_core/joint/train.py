@@ -2,7 +2,6 @@
 
 import argparse
 import copy
-from datetime import timedelta
 import logging
 import os
 from pathlib import Path
@@ -42,10 +41,9 @@ def runtime(config):
         torch.cuda.set_device(device)
     validation_group = None
     if world > 1:
-        timeout = timedelta(seconds=int(config.get("distributed_timeout_seconds", 7200)))
-        dist.init_process_group("nccl" if device.type == "cuda" else "gloo", timeout=timeout)
+        dist.init_process_group("nccl" if device.type == "cuda" else "gloo")
         # Pool validation arrays on the host without allocating GPU staging buffers.
-        validation_group = dist.new_group(backend="gloo", timeout=timeout) if device.type == "cuda" else dist.group.WORLD
+        validation_group = dist.new_group(backend="gloo") if device.type == "cuda" else dist.group.WORLD
     return device, rank, world, validation_group
 
 

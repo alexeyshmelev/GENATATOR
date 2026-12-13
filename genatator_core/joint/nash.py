@@ -86,8 +86,12 @@ class JointGradients:
             if task not in self.counts or not bool(torch.isfinite(loss)):
                 raise ValueError(f"Unknown objective or nonfinite loss for {task}")
             self.loss_totals[task] += float(loss.detach())
-        # Sum after differentiation. A single BF16 backward of the loss sum
-        # can round differently from the individual task derivatives.
+        if not self.enabled:
+            # Counts span all microbatches and ranks. The later reduction is a sum.
+            if losses:
+                sum(loss / self.counts[task] for task, loss in losses.items()).backward()
+            return
+
         for index, (task, loss) in enumerate(losses.items()):
             # A separate call scope releases the temporary tuple before the next backward.
             self._add_task(task, loss, retain_graph=index + 1 < len(losses))
@@ -98,7 +102,7 @@ class JointGradients:
             if value is None:
                 continue
             value = value.detach().float()
-            if self.enabled and index in self.shared:
+            if index in self.shared:
                 entries = self.gradients[task]
                 if index in entries:
                     entries[index].add_(value)

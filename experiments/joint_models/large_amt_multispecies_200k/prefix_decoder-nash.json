@@ -96,7 +96,6 @@
     "logging_steps": 100,
     "eval_steps": 5000,
     "save_steps": 1250,
-    "distributed_timeout_seconds": 7200,
     "bf16": true,
     "fp16": false,
     "resume_from_checkpoint": null,
