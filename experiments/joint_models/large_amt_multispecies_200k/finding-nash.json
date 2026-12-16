@@ -13,7 +13,8 @@
       "num_mem_tokens": 20,
       "segment_size": 8172,
       "use_denom": true
-    }
+    },
+    "speed_decorator": "h100"
   },
   "train": {
     "finding": {

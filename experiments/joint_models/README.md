@@ -14,11 +14,11 @@ One encoder predicts transcript boundaries and intragenic coverage. A full model
 The human configs use a plain encoder and Nash-MTL. Each Large pair changes only `nash_mtl.enabled` and output paths. The encoder, data and training schedule match within a pair.
 
 ```bash
-torchrun --standalone --nproc-per-node=8 --module genatator_core.joint.train \
+torchrun --standalone --nproc-per-node=2 --module genatator_core.joint.train \
   --config experiments/joint_models/large_amt_multispecies_200k/prefix_decoder-nash.json
 ```
 
-The Large runs requested 8 GPUs, 40 CPUs and 1,500,000 MiB of host RAM per experiment. These are launch settings. The training JSON controls the model and data. For a single GPU use `python -m genatator_core.joint.train --config ...`. Changing the rank count changes the global batch.
+The current Large AMT runs request two H100 GPUs, 40 CPUs and 450 GiB of RAM per job. All eight configs set `model.speed_decorator` to `"h100"`. See the [H100 requirements](../../kernels/h100/README.md). Omit this field for native execution. For a single GPU use `python -m genatator_core.joint.train --config ...`. Changing the rank count changes the global batch.
 
 ### Encoder and data
 
@@ -39,7 +39,7 @@ The Large runs requested 8 GPUs, 40 CPUs and 1,500,000 MiB of host RAM per exper
 
 ### Training and validation
 
-- **Sampling.** The finding model sees only finding windows. Full models alternate shuffled finding windows and transcript groups across the global update. With eight ranks and two accumulation steps there are eight examples of each kind per update. Each example contributes losses only for its own tasks. The sampler avoids duplicate indices within an update.
+- **Sampling.** The finding model sees only finding windows. Full models alternate shuffled finding windows and transcript groups across the global update. With two ranks and two accumulation steps there are two examples of each kind per update. Each example contributes losses only for its own tasks. The sampler avoids duplicate indices within an update.
 - **Loading.** The Large configs enable `train.finding.finding_window_reads` to read only intersecting Parquet blocks. `training.dataloader_num_workers` sets CPU workers per rank (zero for synchronous loading). `dataloader_prefetch_factor` defaults to one batch per worker. Checkpoints track consumed assignments.
 - **Task means.** Each task divides by its own number of supervised examples across all ranks and accumulation steps. The trainer checks the expected tasks against the actual losses on each sample. The baseline sums the normalized losses and calls backward once per supervised microbatch. This preserves task weighting. BF16 rounding can differ from differentiating each loss separately. Nash-MTL still differentiates each task independently.
 - **Nash-MTL.** With `nash_mtl.enabled: true`, the trainer keeps a separate FP32 gradient sum per task for the encoder only. It averages each globally before computing pairwise dot products. The existing Newton solver finds positive weights satisfying `(GᵀG)α = 1/α`, where columns of G are task gradients with respect to encoder parameters. Each update uses fresh weights. A failed solve logs `nash/fallback` and uses an unweighted sum. See [Navon et al., §3.3 and Appendix C](https://proceedings.mlr.press/v162/navon22a.html).
@@ -48,6 +48,12 @@ The Large runs requested 8 GPUs, 40 CPUs and 1,500,000 MiB of host RAM per exper
 - **Distributed validation.** Each GPU evaluates a disjoint slice of each validation dataset. Rank zero pools predictions and labels on the CPU before computing AUCs and combines interval counts before computing F1. Multi-GPU training requires Gloo for CPU communication. Both process groups use PyTorch’s default timeouts.
 - **Selection.** Finding uses a learning rate of 1e-5 and `finding/mean_roc_auc` across six channels. Full models use 5e-5 and `segmentation/interval_f1_exon`. The latter compares exact exon intervals inside supplied spans. Filling F1 instead compares contiguous runs of predicted exonic bases.
 - **Restart.** Use the [run and checkpoint rules](../../README.md#outputs-and-restart). Resume with the same rank count, accumulation and dataset fingerprints. Each checkpoint stores the model, optimizer, scheduler, sampler and per-rank random states. Large AMT runs save every 1,250 updates, including between validations. Only validation can select a new best model.
+
+### Exon and intron filling
+
+The six full Large AMT configs set `model.exon_intron_filling` to `true`. The splice-site and filling heads classify the activated U-Net output directly. The two filling channels predict exon and intron. The exon target is the union of exonic bases across isoforms sharing a span. The intron target is its complement. Both channels contribute to one mean binary cross-entropy loss.
+
+The filling interval metric counts a base as exonic when the exon score strictly exceeds the intron score. Ties count as intron. Candidate generation keeps the existing 0.5 exon probability cutoff. For a previous single-channel checkpoint, use its original config without `exon_intron_filling` to retain the residual path and one-channel classifier.
 
 ### What the decoder sees
 

@@ -182,6 +182,16 @@ def _gpt_config(model_cfg: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def build_model(cfg: Dict[str, Any], task: str):
+    binding = cfg["model"].get("speed_decorator")
+    if binding is None:
+        return _build_model(cfg, task)
+    if binding != "h100":
+        raise ValueError(f"Unknown model.speed_decorator: {binding!r}")
+    from kernels.h100 import h100
+    return h100(config=cfg["model"], task=task)(_build_model)(cfg, task)
+
+
+def _build_model(cfg: Dict[str, Any], task: str):
     model_cfg = cfg["model"]
     family = model_cfg["family"]
     if family == "joint":

@@ -12,7 +12,7 @@ GENATATOR trains models to find genes, classify transcripts and predict exon str
 
 ## Installation
 
-Run the examples from the checkout root on Linux. Use a CUDA-capable GPU for the supplied training configs. The following environment matches the main packages used for the joint Large AMT experiments on A100. The optional [A100 kernels](kernels/README.md) have a separate version matrix.
+Run the examples from the checkout root on Linux. Use a CUDA-capable GPU for the supplied training configs. The eight multispecies Large AMT configs enable the [H100 kernels](kernels/h100/README.md) by default. They require an SM90 GPU, the CUDA 12 toolkit and `nvcc`. Remove `model.speed_decorator` to use native PyTorch on other GPUs. The [A100 kernels](kernels/README.md) have a separate version matrix.
 
 ```bash
 git clone https://github.com/alexeyshmelev/GENATATOR.git
@@ -42,14 +42,14 @@ export GENATATOR_CACHE_DIR="$HOME/.cache/genatator"
 
 ## Train a model
 
-Choose **one** command. The first trains the human ModernGENA Base junction model on one GPU. The second runs the multispecies Large AMT version with Nash-MTL on eight GPUs on one host. Set the process count to the number of GPUs allocated to the job.
+Choose **one** command. The first trains the human ModernGENA Base junction model on one GPU. The second runs the multispecies Large AMT version with Nash-MTL on two H100 GPUs on one host. Set the process count to the number of GPUs allocated to the job.
 
 ```bash
 python -m genatator_core.joint.train --config experiments/joint_models/junction_train.json
 ```
 
 ```bash
-torchrun --standalone --nproc-per-node=8 --module genatator_core.joint.train \
+torchrun --standalone --nproc-per-node=2 --module genatator_core.joint.train \
   --config experiments/joint_models/large_amt_multispecies_200k/junction-nash.json
 ```
 
@@ -151,5 +151,5 @@ All fields in this table belong to `training`. The shipped configs use a single 
 | [genatator_core/joint/](genatator_core/joint/) | Joint encoder, heads, losses, sampling, validation and FASTA inference |
 | [finding/](finding/), [segmentation/](segmentation/), [transcript_type/](transcript_type/) | Single-task entry points and training configs |
 | [experiments/](experiments/) | [Joint models](experiments/joint_models/), [edge × region comparisons](experiments/massive_gene_finding_evaluation/), GPT sweeps and other experiment configs |
-| [kernels/](kernels/README.md) | Optional A100 acceleration and supported profiles |
+| [kernels/](kernels/README.md) | [H100 acceleration](kernels/h100/README.md) and separate A100 profiles |
 | [tests/](tests/), [smoke_tests/](smoke_tests/) | Regression tests and smoke checks |

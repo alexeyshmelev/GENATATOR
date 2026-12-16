@@ -86,7 +86,8 @@ class JointTranscriptModel(JointFindingModel):
         self.unet_chunk_size = config["unet_chunk_size"]
         self.activation = nn.SiLU()
         self.site_head = nn.Linear(width * 2, 4)
-        self.filling_head = nn.Linear(width * 2, 1)
+        self.exon_intron_filling = config.get("exon_intron_filling", False)
+        self.filling_head = nn.Linear(width * 2, 2 if self.exon_intron_filling else 1)
         self.type_head = nn.Linear(width, 1)
         self.cls = tokenizer.cls_token_id
         if self.cls is None:
@@ -167,7 +168,8 @@ class JointTranscriptModel(JointFindingModel):
         refined = run_unet_in_chunks_single_sample(
             expanded, unet=unet, activation_fn=self.activation, chunk_size=self.unet_chunk_size,
         )
-        features = (expanded + refined)[0]
+        # The two-track model classifies the U-Net output directly.
+        features = refined[0] if self.exon_intron_filling else (expanded + refined)[0]
         return SpanPrediction(
             nucleotide_states=expanded[0, :, self.encoder.hidden_size:],
             transcript_type=self.type_head(cls).squeeze(),
@@ -178,7 +180,9 @@ class JointTranscriptModel(JointFindingModel):
     @staticmethod
     def _predicted_candidates(output, strand, threshold, capacity=None):
         sites = selected_sites(output.sites.detach().float().sigmoid().cpu().numpy(), strand, threshold)
-        filling = output.filling.detach().float().sigmoid().cpu().numpy()
+        # Candidate generation still uses the exon probability alone.
+        exon = output.filling[:, 0] if output.filling.ndim == 2 else output.filling
+        filling = exon.detach().float().sigmoid().cpu().numpy()
         exons = candidate_exons(sites, filling, strand, capacity=capacity)
         return sites, exons
 
@@ -189,9 +193,12 @@ class JointTranscriptModel(JointFindingModel):
         sites, filling, reference_sites, junctions = reference_structure(chains, length, strand)
         offset = 0 if strand == "+" else 2
         device = output.sites.device
+        filling_labels = torch.from_numpy(filling).to(device)
+        if self.exon_intron_filling:
+            filling_labels = torch.stack((filling_labels, 1 - filling_labels), dim=-1)
         losses = {
             "splice_site": binary_loss(output.sites[:, offset:offset + 2], torch.from_numpy(sites[:, offset:offset + 2]).to(device)),
-            "exon_filling": binary_loss(output.filling, torch.from_numpy(filling).to(device)),
+            "exon_filling": binary_loss(output.filling, filling_labels),
         }
         label = group.transcript_type
         if label is not None:

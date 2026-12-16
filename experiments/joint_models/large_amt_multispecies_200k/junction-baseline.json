@@ -14,7 +14,9 @@
       "segment_size": 8172,
       "use_denom": true
     },
-    "unet_chunk_size": 8192
+    "unet_chunk_size": 8192,
+    "speed_decorator": "h100",
+    "exon_intron_filling": true
   },
   "train": {
     "finding": {

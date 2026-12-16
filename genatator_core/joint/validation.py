@@ -92,7 +92,12 @@ class ValidationMetrics:
         for channel in (offset, offset + 1):
             self.sites[channel].append(scores[:, channel])
             self.site_targets[channel].append(supervision.site_targets[:, channel])
-        filling = (output.filling.float().sigmoid().cpu().numpy() >= 0.5).astype(np.int8)
+        logits = output.filling.float()
+        if logits.ndim == 2:
+            exon, intron = logits.unbind(dim=-1)
+            filling = (exon > intron).cpu().numpy()
+        else:
+            filling = (logits.sigmoid() >= 0.5).cpu().numpy()
         self.counts["exon_filling/union_interval_f1"] += interval_counts(supervision.filling_targets.astype(np.int8), filling)
         is_lnc = bool(output.transcript_type >= 0)
         if group.transcript_type is not None:

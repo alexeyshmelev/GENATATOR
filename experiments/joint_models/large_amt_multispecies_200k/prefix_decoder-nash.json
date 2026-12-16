@@ -20,7 +20,9 @@
       "num_attention_heads": 4,
       "intermediate_size": 3072,
       "reference_only_supervision": true
-    }
+    },
+    "speed_decorator": "h100",
+    "exon_intron_filling": true
   },
   "train": {
     "finding": {
