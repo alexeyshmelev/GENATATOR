@@ -8,6 +8,7 @@ import json
 import logging
 import os
 from pathlib import Path
+from typing import NamedTuple
 
 from filelock import FileLock
 import numpy as np
@@ -130,10 +131,22 @@ def tokenize_span(dna, tokenizer, nucleotide_tokenizer, *, max_positions=None) -
     )
 
 
+class TranscriptTargets(NamedTuple):
+    labels: torch.Tensor
+    transcript_type: int | None
+
+
 def training_span(group, config, tokenizer, nucleotide_tokenizer):
     lengths = resolve_dataset_lengths(dict(config, model_family="bpe_gpt"), "segmentation")
-    dna = group.dna[:lengths["_resolved_max_nucleotides"]]
+    sequence = str(group["dna_sequence"]).upper() if isinstance(group, dict) else group.dna
+    dna = sequence[:lengths["_resolved_max_nucleotides"]]
     tokens = tokenize_span(dna, tokenizer, nucleotide_tokenizer, max_positions=lengths["_resolved_max_tokens"])
+    if isinstance(group, dict):
+        meta = parse_metadata(group["metadata"])
+        labels = torch.as_tensor(group["labels"][:tokens.nucleotide_ids.numel()], dtype=torch.float32)
+        if labels.shape != (tokens.nucleotide_ids.numel(), 5):
+            raise ValueError(f"Unaligned nucleotide labels for {meta.transcript_id}")
+        return TranscriptTargets(labels, _type_label(meta.transcript_type)), tokens
     cropped = group.dna[:tokens.nucleotide_ids.numel()]
     return TranscriptGroup(group.metadata, cropped, group.references), tokens
 
@@ -238,7 +251,7 @@ def _select_remote_finding_files(config, assemblies):
     config["data_files"] = subset
 
 
-def datasets_from_config(config, tokenizer, nucleotide_tokenizer, *, finding_only, segmentation_only=False):
+def datasets_from_config(config, tokenizer, nucleotide_tokenizer, *, finding_only, segmentation_only=False, per_transcript=False):
     finding = None
     finding_config = None
     if not segmentation_only:
@@ -247,7 +260,7 @@ def datasets_from_config(config, tokenizer, nucleotide_tokenizer, *, finding_onl
         targets = channel_indices("finding_edge", finding_config) + channel_indices("finding_region", finding_config)
         finding_config["target_indices"] = targets
         _select_remote_finding_files(finding_config, finding_assemblies)
-        finding = GenatatorDataset(finding_config, "finding_edge", tokenizer, for_inference=True)
+        finding = GenatatorDataset(finding_config, "finding_edge", tokenizer, for_inference=not per_transcript)
         found = {key[0] for key in finding.finding_window_groups}
         if not found or (finding_assemblies and not found <= finding_assemblies):
             raise ValueError(f"Finding loader selected unexpected assemblies {sorted(found)}")
@@ -271,6 +284,10 @@ def datasets_from_config(config, tokenizer, nucleotide_tokenizer, *, finding_onl
         "nucleotide_tokenizer": hashlib.sha256(nucleotide_tokenizer.backend_tokenizer.to_str().encode()).hexdigest(),
         "group_by": ["assembly", "chromosome", "gene", "strand", "start", "end"],
     }
+    if per_transcript:
+        # Keep the native row order and each transcript's own five label tracks.
+        identity["group_by"] = None
+        return finding, raw, _json_hash(identity)
     fingerprint = _json_hash(identity)
     root = Path(os.environ.get("GENATATOR_CACHE_DIR", Path.home() / ".cache/genatator")).expanduser() / "joint_indexes"
     root.mkdir(parents=True, exist_ok=True)

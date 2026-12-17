@@ -76,34 +76,16 @@ class SegmentationSupervision:
     decoder_positions: int = 0
 
 
-class JointTranscriptModel(JointFindingModel):
+class JointSpanModel(JointFindingModel):
+    """Expand a single encoder pass and retain its CLS state for transcript type."""
+
     def __init__(self, config, tokenizer):
         super().__init__(config, tokenizer)
         self.variant = config["variant"]
-        width = self.encoder.hidden_size
-        self.nucleotide_embedding = nn.Embedding(len(tokenizer), width)
-        self.unet = UNET1DSegmentationHead(width * 2, width * 2, output_channels_list=config.get("unet_channels"))
-        self.unet_chunk_size = config["unet_chunk_size"]
-        self.activation = nn.SiLU()
-        self.site_head = nn.Linear(width * 2, 4)
-        self.exon_intron_filling = config.get("exon_intron_filling", False)
-        self.filling_head = nn.Linear(width * 2, 2 if self.exon_intron_filling else 1)
-        self.type_head = nn.Linear(width, 1)
+        self.nucleotide_embedding = nn.Embedding(len(tokenizer), self.encoder.hidden_size)
         self.cls = tokenizer.cls_token_id
         if self.cls is None:
             raise ValueError("Joint transcript classification requires the ModernGENA CLS token")
-        if self.variant == "junction":
-            encoder_config = self.encoder.backbone.config if self.encoder.kind == "plain" else self.encoder.backbone.encoder_config
-            self.junction = JunctionHead(width, encoder_config.global_rope_theta)
-            self.pointer = None
-        elif self.variant in {"bos_decoder", "prefix_decoder"}:
-            self.junction = None
-            self.pointer = ExonPointer(width, config["decoder"], self.variant == "prefix_decoder")
-            self.reference_only = config["decoder"].get("reference_only_supervision", False)
-        else:
-            raise ValueError(f"Unknown joint transcript variant {self.variant!r}")
-        final = "junction" if self.junction is not None else "decoder"
-        self.objectives = (*JointFindingModel.objectives, "transcript_type", "splice_site", "exon_filling", final)
 
     def _span_states(self, tokens, allow_long):
         device = self.type_head.weight.device
@@ -160,6 +142,31 @@ class JointTranscriptModel(JointFindingModel):
         if not bool(valid.all()):
             raise ValueError("The encoder did not cover the complete genomic span")
         return expanded, cls
+
+
+class JointTranscriptModel(JointSpanModel):
+    def __init__(self, config, tokenizer):
+        super().__init__(config, tokenizer)
+        width = self.encoder.hidden_size
+        self.unet = UNET1DSegmentationHead(width * 2, width * 2, output_channels_list=config.get("unet_channels"))
+        self.unet_chunk_size = config["unet_chunk_size"]
+        self.activation = nn.SiLU()
+        self.site_head = nn.Linear(width * 2, 4)
+        self.exon_intron_filling = config.get("exon_intron_filling", False)
+        self.filling_head = nn.Linear(width * 2, 2 if self.exon_intron_filling else 1)
+        self.type_head = nn.Linear(width, 1)
+        if self.variant == "junction":
+            encoder_config = self.encoder.backbone.config if self.encoder.kind == "plain" else self.encoder.backbone.encoder_config
+            self.junction = JunctionHead(width, encoder_config.global_rope_theta)
+            self.pointer = None
+        elif self.variant in {"bos_decoder", "prefix_decoder"}:
+            self.junction = None
+            self.pointer = ExonPointer(width, config["decoder"], self.variant == "prefix_decoder")
+            self.reference_only = config["decoder"].get("reference_only_supervision", False)
+        else:
+            raise ValueError(f"Unknown joint transcript variant {self.variant!r}")
+        final = "junction" if self.junction is not None else "decoder"
+        self.objectives = (*JointFindingModel.objectives, "transcript_type", "splice_site", "exon_filling", final)
 
     def span(self, tokens, *, allow_long, checkpoint_chunks=False):
         expanded, cls = self._span_states(tokens, allow_long)
@@ -254,7 +261,59 @@ class JointTranscriptModel(JointFindingModel):
         return [(score, tuple(sorted(orient(exon, len(values), strand) for exon in chain))) for score, chain in ordered]
 
 
+class JointSegmentationModel(JointSpanModel):
+    """Classify individual transcripts without site proposals or exon assembly."""
+
+    variants = ("unet", "gemma")
+    objectives = ("edge", "region", "transcript_type", "segmentation")
+
+    def __init__(self, config, tokenizer):
+        super().__init__(config, tokenizer)
+        width = self.encoder.hidden_size
+        self.type_head = nn.Linear(width, 1)
+        if self.variant == "unet":
+            self.unet = UNET1DSegmentationHead(width * 2, width * 2, output_channels_list=config.get("unet_channels"))
+            self.unet_chunk_size = config["unet_chunk_size"]
+            self.activation = nn.SiLU()
+            self.fc = nn.Linear(width * 2, 5)
+        else:
+            from genatator_core.gpt_head import T5GemmaSegmentationHead
+
+            self.gpt_head = T5GemmaSegmentationHead(encoder_dim=width * 2, **config["gpt"])
+
+    def segment(self, tokens, targets=None, *, checkpoint_chunks=False):
+        expanded, cls = self._span_states(tokens, allow_long=targets is None)
+        type_logit = self.type_head(cls).squeeze()
+        # The compact span contains only bases covered by retained BPE tokens.
+        labels = None if targets is None else targets.labels.to(expanded.device, non_blocking=True)[None]
+        if self.variant == "unet":
+            unet = partial(checkpoint, self.unet, use_reentrant=False) if checkpoint_chunks else self.unet
+            z = run_unet_in_chunks_single_sample(
+                expanded, unet=unet, activation_fn=self.activation, chunk_size=self.unet_chunk_size,
+            )
+            logits = self.fc(z)
+            if labels is not None:
+                loss = binary_loss(logits, labels)
+        else:
+            mask = torch.ones(expanded.shape[:2], dtype=torch.bool, device=expanded.device)
+            loss, logits = self.gpt_head(expanded, nucleotide_mask=mask, labels=labels)
+        losses = {}
+        if targets is not None:
+            losses["segmentation"] = loss
+            if targets.transcript_type is not None:
+                losses["transcript_type"] = binary_loss(type_logit, type_logit.new_tensor(targets.transcript_type))
+        return logits[0], type_logit, losses
+
+    def forward(self, source, item, *, checkpoint_chunks=False):
+        if source == "finding":
+            return self.finding_losses(self.finding(item), item)
+        targets, tokens = item
+        return self.segment(tokens, targets, checkpoint_chunks=checkpoint_chunks)[2]
+
+
 def build_joint_model(config, tokenizer):
+    if config["variant"] in JointSegmentationModel.variants:
+        return JointSegmentationModel(config, tokenizer)
     if config["variant"] == "finding":
         return JointFindingModel(config, tokenizer)
     return JointTranscriptModel(config, tokenizer)

@@ -5,14 +5,14 @@ GENATATOR trains models to find genes, classify transcripts and predict exon str
 | Goal | Start here | Result |
 | --- | --- | --- |
 | Annotate an assembly or chromosome | [FASTA to GFF3](#annotate-a-fasta-file) | Stranded transcripts, exons and inferred mRNA coding sequences |
-| Train one model for multiple tasks | [Joint experiments](experiments/joint_models/README.md) | ModernGENA Base or Large AMT, with four choices of output heads |
+| Train one model for multiple tasks | [Finding and exon assembly](experiments/joint_models/README.md) or [direct segmentation](#joint-models-with-direct-segmentation) | Shared ModernGENA encoder with task-specific heads |
 | Locate transcript boundaries | [Finding configs](finding/configs/) | Four start/end tracks and two intragenic tracks from separate models |
 | Segment known transcripts | [Segmentation configs](segmentation/configs/) | Nucleotide predictions and transcript-relative GFF3 |
 | Distinguish mRNA from lncRNA | [Transcript type configs](transcript_type/configs/) | Transcript probabilities, classes and accuracy |
 
 ## Installation
 
-Run the examples from the checkout root on Linux. Use a CUDA-capable GPU for the supplied training configs. The eight multispecies Large AMT configs enable the [H100 kernels](kernels/h100/README.md) by default. They require an SM90 GPU, the CUDA 12 toolkit and `nvcc`. Remove `model.speed_decorator` to use native PyTorch on other GPUs. The [A100 kernels](kernels/README.md) have a separate version matrix.
+Run the examples from the checkout root on Linux. Use a CUDA-capable GPU for the supplied training configs. The [eight Large AMT finding and assembly configs](experiments/joint_models/large_amt_multispecies_200k/) enable the [H100 kernels](kernels/h100/README.md) by default. They require an SM90 GPU, the CUDA 12 toolkit and `nvcc`. The two [direct segmentation configs](experiments/joint_segmentation/) use A100s. Remove `model.speed_decorator` to use native PyTorch on other GPUs.
 
 ```bash
 git clone https://github.com/alexeyshmelev/GENATATOR.git
@@ -54,6 +54,24 @@ torchrun --standalone --nproc-per-node=2 --module genatator_core.joint.train \
 ```
 
 These are full training runs. For a short trial, copy the JSON, choose a fresh `training.output_dir` and lower `max_steps`, `eval_steps`, `save_steps` and `warmup_steps` together. A shorter schedule still prepares the datasets and runs validation.
+
+### Joint models with direct segmentation
+
+Use the [U-Net](experiments/joint_segmentation/unet.json) or [T5Gemma](experiments/joint_segmentation/gemma.json) config. Both start from pretrained ModernGENA Large. Each rank processes one example per update. The global sampler alternates finding windows (edge and region losses) with status-1 transcripts (segmentation and known transcript type). Each task contributes its global mean loss. These variants use ordinary backpropagation and omit `nash_mtl`.
+
+```bash
+torchrun --standalone --nproc-per-node=3 --module genatator_core.joint.train \
+  --config experiments/joint_segmentation/unet.json
+torchrun --standalone --nproc-per-node=4 --module genatator_core.joint.train \
+  --config experiments/joint_segmentation/gemma.json
+```
+
+Both configs use 22,222 encoder positions, AMT segments of 8,172 BPE tokens plus 20 memory tokens and 8,192-base segmentation chunks. Training is multispecies. Validation uses human chr20 and selects checkpoints by exact exon interval F1 per transcript, pooled over the split.
+
+- U-Net predicts 5′ UTR, exon, intron, 3′ UTR and CDS. Validation compares exon with intron and CDS with intron and both UTR tracks.
+- T5Gemma predicts exon or intron at 100 offsets. Labeled validation uses teacher forcing and scores the first offset. Free generation feeds back its own first-offset prediction. The GFF path infers mRNA CDS with the existing heuristic. The standalone validation CDS field is not a measure of that heuristic.
+
+The `a100` decorator uses BF16, SM80, CUDA 12 and `nvcc`. For the optimized T5Gemma generation path, use PyTorch 2.5.1, Triton 3.1.0 and **Transformers 4.55.4** in the installation command above. Dense global attention during training uses FlashAttention with the original 10% dropout. Its random masks can differ at the same seed. Evaluation disables dropout.
 
 ### Single-task commands
 

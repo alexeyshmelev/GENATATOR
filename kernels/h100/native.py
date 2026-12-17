@@ -1,4 +1,4 @@
-"""Build the Hopper leaves from checked-in CUDA source in an external cache."""
+"""Build the shared CUDA kernels from checked-in CUDA source in an external cache."""
 
 import ctypes
 import fcntl
@@ -29,13 +29,14 @@ def library(filename):
     locations = (runtime / "lib", toolkit / "lib64", toolkit / "lib")
     cudart = next((p / "libcudart.so.12" for p in locations if (p / "libcudart.so.12").is_file()), None)
     if cudart is None:
-        raise OSError("H100 kernels require the CUDA 12 runtime and nvcc")
+        raise OSError("GENATATOR kernels require the CUDA 12 runtime and nvcc")
+    arch = "sm_80" if torch.cuda.get_device_capability() == (8, 0) else "sm_90"
     args = [
         str(compiler),
         "-std=c++17",
         "-O3",
         "--fmad=false",
-        "-arch=sm_90",
+        f"-arch={arch}",
         "-shared",
         "-Xcompiler=-fPIC",
         "--cudart=none",
@@ -50,7 +51,7 @@ def library(filename):
     ]
     version = subprocess.check_output([str(compiler), "--version"])
     key = hashlib.sha256(source.read_bytes() + version + repr(args).encode()).hexdigest()
-    directory = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "genatator/h100" / key
+    directory = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "genatator" / arch / key
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     target = directory / (source.stem + ".so")
     with (directory / "build.lock").open("a") as lock:

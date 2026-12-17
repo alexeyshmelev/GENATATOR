@@ -185,6 +185,10 @@ def build_model(cfg: Dict[str, Any], task: str):
     binding = cfg["model"].get("speed_decorator")
     if binding is None:
         return _build_model(cfg, task)
+    if binding == "a100":
+        from kernels.a100_joint import accelerate
+
+        return accelerate(_build_model(cfg, task), cfg["model"], task)
     if binding != "h100":
         raise ValueError(f"Unknown model.speed_decorator: {binding!r}")
     from kernels.h100 import h100

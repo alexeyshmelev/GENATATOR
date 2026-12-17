@@ -117,7 +117,17 @@ def _update_attention_mask(self, attention_mask, output_attentions=False):
             n = attention_mask.size(1)
             plan.global_mask = torch.zeros((1, 1, n, n), dtype=self.dtype, device=attention_mask.device)
         return plan, plan
-    return _masks(self, attention_mask)
+    global_mask, local_mask = _masks(self, attention_mask)
+    # A100 AMT strips padding before recurrence. A redundant all-zero bias
+    # would force efficient SDPA instead of FlashAttention for global layers.
+    # Keep evaluation and every masked input on their original path.
+    if (
+        getattr(self, "_flash_dense_training", False) and self.training
+        and torch.is_autocast_enabled() and torch.get_autocast_dtype("cuda") == torch.bfloat16
+        and not torch.cuda.is_current_stream_capturing() and bool((attention_mask == 1).all())
+    ):
+        global_mask = None
+    return global_mask, local_mask
 
 
 def _attention_forward(self, hidden_states, output_attentions=False, **kwargs):

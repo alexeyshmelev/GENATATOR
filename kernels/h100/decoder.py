@@ -103,10 +103,20 @@ class _Generation:
         self.output = first.new_empty((1, self.length, first.size(-1)))
         size = min(self.context, self.length)
         self.mask = projected.new_zeros((1, 1, 1, size))
-        layers = [StaticLayer(size) for _ in fresh.self_attention_cache.layers]
-        self.cache = EncoderDecoderCache(Cache(layers=layers), fresh.cross_attention_cache)
-        for layer, source in zip(layers, fresh.self_attention_cache.layers):
-            layer.lazy_initialization(source.keys)
+        if hasattr(StaticLayer, "lazy_initialization"):
+            layers = [StaticLayer(size) for _ in fresh.self_attention_cache.layers]
+            for layer, source in zip(layers, fresh.self_attention_cache.layers):
+                layer.lazy_initialization(source.keys)
+            self_cache = Cache(layers=layers)
+        else:
+            # Transformers 4.55 allocates its static layers at construction.
+            from transformers.cache_utils import StaticCache
+
+            self_cache = StaticCache(
+                config=head.decoder.config, max_batch_size=1, max_cache_len=size,
+                device=projected.device, dtype=projected.dtype,
+            )
+        self.cache = EncoderDecoderCache(self_cache, fresh.cross_attention_cache)
         if self.gpt2 and self.length > self.context:
             self.window = projected.new_zeros((1, self.context, projected.size(-1)))
         self.cross = []
@@ -174,17 +184,20 @@ class _Generation:
         # The last full encoder slice stays anchored at the right boundary.
         return self.offsets + (self.pos - self.context + 1).clamp(max=self.length - self.span)
 
+    def _shift_cache(self):
+        for layer in self.cache.self_attention_cache.layers:
+            for t in (layer.keys, layer.values):
+                t.copy_(t.roll(-1, dims=2))
+        if self.cross:
+            indices = self._indices()
+            for i, layer in enumerate(self.cache.cross_attention_cache.layers):
+                for j, t in enumerate((layer.keys, layer.values)):
+                    values = self.cross[2 * i + j].index_select(1, indices)
+                    t.copy_(values.view(1, self.span, -1, t.size(-1)).transpose(1, 2))
+
     def _gemma(self, token, shifted):
         if shifted:
-            for layer in self.cache.self_attention_cache.layers:
-                for t in (layer.keys, layer.values):
-                    t.copy_(t.roll(-1, dims=2))
-            if self.cross:
-                indices = self._indices()
-                for i, layer in enumerate(self.cache.cross_attention_cache.layers):
-                    for j, t in enumerate((layer.keys, layer.values)):
-                        values = self.cross[2 * i + j].index_select(1, indices)
-                        t.copy_(values.view(1, self.span, -1, t.size(-1)).transpose(1, 2))
+            self._shift_cache()
         return self.head.decoder(
             inputs_embeds=token,
             attention_mask={"sliding_attention": self.mask},
@@ -270,7 +283,8 @@ def _generate_single(self, projected_encoder):
             self.add_encoder_to_decoder_input,
         )
         if self._h100_generation is None or self._h100_generation[0] != signature:
-            self._h100_generation = signature, _Generation(self, x)
+            generation = getattr(self, "_generation_class", _Generation)
+            self._h100_generation = signature, generation(self, x)
         return self._h100_generation[1].predict(x)
 
 

@@ -392,10 +392,7 @@ class T5GemmaSegmentationHead(nn.Module):
             device=device,
             dtype=dtype,
         )
-        return EncoderDecoderCache(
-            self_attention_cache=self_cache,
-            cross_attention_cache=DynamicCache(),
-        )
+        return EncoderDecoderCache(self_cache, DynamicCache())
 
     @staticmethod
     def _refresh_cross_attention_cache(past_key_values):
@@ -405,10 +402,7 @@ class T5GemmaSegmentationHead(nn.Module):
             raise RuntimeError(
                 "Bounded GPT generation requires transformers cache classes"
             )
-        return EncoderDecoderCache(
-            self_attention_cache=past_key_values.self_attention_cache,
-            cross_attention_cache=DynamicCache(),
-        )
+        return EncoderDecoderCache(past_key_values.self_attention_cache, DynamicCache())
 
     def _roll_cross_attention_cache(
         self,
@@ -513,11 +507,11 @@ class T5GemmaSegmentationHead(nn.Module):
         ):
             return self._refresh_cross_attention_cache(past_key_values)
 
-    def _teacher_forced_single(
+    def _teacher_hidden_chunks(
         self,
         projected_encoder: torch.Tensor,
         target_classes: torch.Tensor,
-    ) -> tuple[torch.Tensor, ...]:
+    ):
         if projected_encoder.ndim != 3 or projected_encoder.shape[0] != 1:
             raise RuntimeError(
                 "Teacher forcing requires one unpadded sample shaped [1, N, H]"
@@ -530,9 +524,6 @@ class T5GemmaSegmentationHead(nn.Module):
         length = int(projected_encoder.shape[1])
         if length == 0:
             raise RuntimeError("The GPT head received an empty nucleotide sequence")
-        logits_chunks: list[list[torch.Tensor]] = [
-            [] for _ in range(self.multi_token_prediction)
-        ]
         for start in range(0, length, self.context_size):
             end = min(length, start + self.context_size)
             target = target_classes[:, start:end]
@@ -566,14 +557,19 @@ class T5GemmaSegmentationHead(nn.Module):
                 encoder_attention_mask=self._unmasked_cross_attention(),
                 use_cache=False,
             )
-            for offset_index, classifier in enumerate(self.classifiers):
-                chunk_logits = classifier(decoder_output.last_hidden_state)
-                if chunk_logits.shape[:2] != target.shape:
-                    raise RuntimeError(
-                        "T5Gemma decoder did not preserve teacher-forcing length: "
-                        f"decoder={tuple(chunk_logits.shape)} target={tuple(target.shape)}"
-                    )
-                logits_chunks[offset_index].append(chunk_logits)
+            if decoder_output.last_hidden_state.shape[:2] != target.shape:
+                raise RuntimeError("Decoder did not preserve teacher-forcing length")
+            yield decoder_output.last_hidden_state
+
+    def _teacher_forced_single(
+        self,
+        projected_encoder: torch.Tensor,
+        target_classes: torch.Tensor,
+    ) -> tuple[torch.Tensor, ...]:
+        logits_chunks = [[] for _ in self.classifiers]
+        for hidden in self._teacher_hidden_chunks(projected_encoder, target_classes):
+            for chunks, classifier in zip(logits_chunks, self.classifiers):
+                chunks.append(classifier(hidden))
         return tuple(torch.cat(chunks, dim=1) for chunks in logits_chunks)
 
     def _check_generation_length(self, length: int) -> None:

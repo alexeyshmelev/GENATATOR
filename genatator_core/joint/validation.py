@@ -10,13 +10,15 @@ import torch.distributed as dist
 from genatator_core.cds_heuristic import infer_cds_with_benchmark_heuristic
 from genatator_core.intervals import f1_from_counts, interval_counts
 from genatator_core.metrics_training import (
+    SEGMENTATION_CLASS_INDEX,
     _safe_binary_roc_auc,
+    segmentation_interval_predictions,
     finding_edge_pr_auc_metrics,
     finding_region_pr_auc_metrics,
     transcript_type_accuracy,
 )
 
-from .data import training_span
+from .data import TranscriptTargets, training_span
 from .structure import runs
 
 
@@ -78,6 +80,17 @@ class ValidationMetrics:
         for name, channels in (("edge", slice(0, 4)), ("region", slice(4, 6))):
             self.finding_scores[name].append(outputs[name][0, mask].detach().float().cpu().numpy())
             self.finding_labels[name].append(labels[:, channels])
+
+    def add_transcript(self, logits, type_logit, losses, targets):
+        self.add_losses(losses)
+        if targets.transcript_type is not None:
+            self.transcript_types.append(float(type_logit))
+            self.transcript_type_targets.append(targets.transcript_type)
+        scores = logits.float().cpu().numpy()
+        labels = targets.labels.cpu().numpy()
+        for name, index in SEGMENTATION_CLASS_INDEX.items():
+            decoded = segmentation_interval_predictions(scores, name)
+            self.counts[f"segmentation/interval_f1_{name}"] += interval_counts(labels[:, index] >= 0.5, decoded)
 
     def add_segmentation(self, model, output, supervision, group, threshold, top_k):
         self.add_losses(supervision.losses)
@@ -158,9 +171,10 @@ class ValidationMetrics:
             if self.chain_count:
                 result[f"splice_site/roc_auc_{name}"] = value
         result.update({name: float(f1_from_counts(*counts)) for name, counts in self.counts.items()})
+        if self.transcript_type_targets or self.chain_count:
+            result["transcript_type/accuracy"] = type_metrics(self.transcript_types, self.transcript_type_targets)["accuracy"]
         if self.chain_count:
             result["splice_site/mean_roc_auc"] = float(np.mean(defined)) if defined else None
-            result["transcript_type/accuracy"] = type_metrics(self.transcript_types, self.transcript_type_targets)["accuracy"]
             result["segmentation/reference_candidates_inserted"] = self.inserted
             result["segmentation/cropped_spans"] = self.cropped
             result["segmentation/evaluated_chains"] = self.chain_count
@@ -195,6 +209,9 @@ def validate(model, datasets, dataset_config, tokenizer, nucleotide, device, set
         for span in _shard(segmentation, rank, world):
             cropped, tokens = training_span(span, dataset_config["segmentation"], tokenizer, nucleotide)
             with torch.autocast(device.type, dtype=torch.bfloat16, enabled=settings["bf16"]):
+                if isinstance(cropped, TranscriptTargets):
+                    metrics.add_transcript(*model.segment(tokens, cropped), cropped)
+                    continue
                 output = model.span(tokens, allow_long=False)
                 supervised = model.segmentation_losses(output, cropped, settings["splice_site_threshold"])
                 metrics.add_segmentation(model, output, supervised, cropped, settings["splice_site_threshold"], settings["top_k"])

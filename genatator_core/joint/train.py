@@ -24,6 +24,7 @@ from genatator_core.utils import set_seed
 
 from .data import datasets_from_config
 from .infer import prediction_settings
+from .model import JointSegmentationModel
 from .nash import JointGradients
 from .prefetch import JointBatchLoader, JointSamples
 from .sampling import JointSampler
@@ -181,13 +182,48 @@ def train_update(model, examples, config, settings, device):
     return log
 
 
+def segmentation_update(model, examples, options, device):
+    """Sum task means, with one ordinary backward per supervised microbatch."""
+    names = JointSegmentationModel.objectives
+    tasks = []
+    for source, item in examples:
+        if source == "finding":
+            tasks.append(("edge", "region"))
+        elif item[0].transcript_type is None:
+            tasks.append(("segmentation",))
+        else:
+            tasks.append(("transcript_type", "segmentation"))
+    counts = torch.tensor([sum(k in row for row in tasks) for k in names], device=device)
+    world = 1
+    if dist.is_initialized():
+        dist.all_reduce(counts)
+        world = dist.get_world_size()
+    # DDP averages across ranks, including ranks with no labels for this head.
+    counts = dict(zip(names, counts.tolist()))
+    sums = torch.zeros(len(names), device=device)
+    for (source, item), expected in zip(examples, tasks):
+        with torch.autocast(device.type, dtype=torch.bfloat16, enabled=options["bf16"]):
+            losses = model(source, item, checkpoint_chunks=options.get("checkpoint_unet_chunks", False))
+        if losses.keys() != set(expected):
+            raise ValueError(f"Expected {expected}, got {list(losses)}")
+        sum(loss * (world / counts[name]) for name, loss in losses.items()).backward()
+        for name, loss in losses.items():
+            sums[names.index(name)] += loss.detach()
+    if dist.is_initialized():
+        dist.all_reduce(sums)
+    return {f"loss/{k}": total / counts[k] for k, total in zip(names, sums.tolist()) if counts[k]}
+
+
 def train(config, path):
     options = config["training"]
     if options["per_device_train_batch_size"] != 1 or options["per_device_eval_batch_size"] != 1:
         raise ValueError("Joint training and validation require one encoder sample per GPU")
     if options.get("fp16"):
         raise ValueError("Use the configured BF16 autocast or FP32 for joint gradient collection.")
-    if not isinstance(config["nash_mtl"]["enabled"], bool):
+    per_transcript = config["model"]["variant"] in JointSegmentationModel.variants
+    if per_transcript and "nash_mtl" in config:
+        raise ValueError("U-Net and Gemma use ordinary backpropagation. Omit nash_mtl.")
+    if not per_transcript and not isinstance(config["nash_mtl"]["enabled"], bool):
         raise ValueError("nash_mtl.enabled must be a Boolean")
     if not isinstance(options.get("checkpoint_unet_chunks", False), bool):
         raise ValueError("training.checkpoint_unet_chunks must be a Boolean")
@@ -203,7 +239,10 @@ def train(config, path):
         for part in split.values():
             if int(part["max_bpe_tokens"]) != int(config["model"]["encoder_context"]):
                 raise ValueError("Dataset BPE positions and the joint encoder context must agree")
-    loaded = [datasets_from_config(split, tokenizer, nucleotide, finding_only=finding_only) for split in data_options]
+    loaded = [
+        datasets_from_config(split, tokenizer, nucleotide, finding_only=finding_only, per_transcript=per_transcript)
+        for split in data_options
+    ]
     (finding, segmentation, tr_fingerprint), (val_finding, val_segmentation, va_fingerprint) = loaded
     fingerprints = [tr_fingerprint, va_fingerprint]
     sizes = {"finding": len(finding)}
@@ -231,6 +270,14 @@ def train(config, path):
         # Model initialization is identical on each replica. Dropout RNG is per rank.
         set_seed(seed + rank)
 
+    train_model = model
+    if per_transcript and world > 1:
+        # Different ranks can have different active heads. Keep the unwrapped
+        # model for validation and checkpoint keys.
+        train_model = torch.nn.parallel.DistributedDataParallel(
+            model, device_ids=[device.index] if device.type == "cuda" else None,
+            find_unused_parameters=True, gradient_as_bucket_view=True,
+        )
     workers = int(options.get("dataloader_num_workers", 0))
     loader = None
     samples = JointSamples(finding, segmentation, config["train"], tokenizer, nucleotide)
@@ -249,7 +296,10 @@ def train(config, path):
                 for assignment in sampler.update():
                     (source, _), item = samples[assignment]
                     examples.append((source, tensor_batch(item, device) if source == "finding" else item))
-            log = train_update(model, examples, config, settings, device)
+            if per_transcript:
+                log = segmentation_update(train_model, examples, options, device)
+            else:
+                log = train_update(model, examples, config, settings, device)
             del examples
             norm = torch.nn.utils.clip_grad_norm_(model.parameters(), float(options["max_grad_norm"]), error_if_nonfinite=True)
             optimizer.step()
