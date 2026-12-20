@@ -6,6 +6,7 @@ import logging
 import os
 from pathlib import Path
 import random
+import shutil
 import tempfile
 import time
 
@@ -18,7 +19,9 @@ from transformers import get_scheduler
 from genatator_core.config import load_json
 from genatator_core.infer_common import prepare_tokenizers
 from genatator_core.model_builders import build_model, load_finetuned_weights
-from genatator_core.run_management import atomic_save_json, create_training_run
+from genatator_core.run_management import (
+    atomic_save_json, create_training_run, is_complete_trainer_checkpoint, newest_complete_checkpoint,
+)
 from genatator_core.torch_compat import trusted_torch_load
 from genatator_core.utils import set_seed
 
@@ -81,6 +84,53 @@ def inference_config(config, checkpoint, directory):
     }
 
 
+def _joint_checkpoint(path):
+    """Only rotate complete joint saves. Leave partial saves and linked paths alone."""
+    return (
+        path.resolve() == path
+        and (path / "joint_state.pt").is_file()
+        and is_complete_trainer_checkpoint(path)
+    )
+
+
+def _resume_history(run_dir, checkpoint, state, protected=None):
+    """Only continue rotation when resuming the latest save under the same output root."""
+    if checkpoint.parent.parent != run_dir.parent or newest_complete_checkpoint(checkpoint.parent) != checkpoint:
+        state.pop("retained_checkpoints", None)
+        state.pop("protected_checkpoint", None)
+        if protected:
+            raise ValueError("Only continuations from the latest local checkpoint can pin a previous save")
+        return
+    if "retained_checkpoints" not in state:
+        # Older joint checkpoints predate rotation. Do not scan sibling runs.
+        state["retained_checkpoints"] = [
+            str(p) for p in checkpoint.parent.glob("checkpoint-*") if _joint_checkpoint(p)
+        ]
+    if protected:
+        pinned = str(Path(protected).expanduser().resolve())
+        if pinned not in state["retained_checkpoints"] or not _joint_checkpoint(Path(pinned)):
+            raise ValueError("training.protected_checkpoint must be a complete checkpoint in this run")
+        state["protected_checkpoint"] = pinned
+
+
+def _plan_retention(checkpoint, state):
+    """Keep the latest and best, then fill the three slots by recency unless one is pinned."""
+    previous = {
+        p for p in map(Path, state.get("retained_checkpoints", ()))
+        if p.parent.parent == checkpoint.parent.parent and _joint_checkpoint(p)
+    }
+    keep = {checkpoint}
+    for key in ("best_model_checkpoint", "protected_checkpoint"):
+        if state.get(key) and Path(state[key]) in previous:
+            keep.add(Path(state[key]))
+    recent = sorted(previous, key=lambda p: int(p.name.split("-")[1]), reverse=True)
+    for path in recent:
+        if len(keep) >= 3:
+            break
+        keep.add(path)
+    return sorted(map(str, keep)), previous - keep
+
+
 def save_checkpoint(config, run_dir, model, optimizer, scheduler, sampler, state, fingerprints, rank, world, device):
     local_rng = rng_state(device)
     if dist.is_initialized():
@@ -95,12 +145,24 @@ def save_checkpoint(config, run_dir, model, optimizer, scheduler, sampler, state
         torch.save(optimizer.state_dict(), stage / "optimizer.pt")
         torch.save(scheduler.state_dict(), stage / "scheduler.pt")
         torch.save({"sampler": sampler.state_dict(), "rng": states, "fingerprints": fingerprints}, stage / "joint_state.pt")
-        atomic_save_json(state, stage / "trainer_state.json")
+        retained, obsolete = _plan_retention(checkpoint, state)
+        atomic_save_json(dict(state, retained_checkpoints=retained), stage / "trainer_state.json")
         atomic_save_json(inference_config(config, checkpoint, checkpoint / "evaluation"), stage / "evaluation_config.json")
         stage.rename(checkpoint)
+        state["retained_checkpoints"] = retained
         chosen = Path(state["best_model_checkpoint"]) if state["best_model_checkpoint"] else checkpoint
         atomic_save_json(inference_config(config, chosen, run_dir / "evaluation"), run_dir / "evaluation_config.json")
         logger.info("Saved complete joint checkpoint %s", checkpoint)
+        for path in obsolete:
+            try:
+                # Never remove additional user files or evaluation outputs.
+                if {p.name for p in path.iterdir()} != {p.name for p in checkpoint.iterdir()}:
+                    logger.warning("Skipping checkpoint with different contents: %s", path)
+                    continue
+                shutil.rmtree(path)
+                logger.info("Removed old joint checkpoint %s", path)
+            except OSError:
+                logger.warning("Could not remove old joint checkpoint %s", path, exc_info=True)
     if dist.is_initialized():
         dist.barrier()
     return checkpoint
@@ -266,6 +328,9 @@ def train(config, path):
         atomic_save_json(config, directory / "training_config.json")
     if plan.resume_from_checkpoint is not None:
         state = load_checkpoint(plan.resume_from_checkpoint, model, optimizer, scheduler, sampler, fingerprints, rank, device)
+        if rank == 0:
+            _resume_history(directory, plan.resume_from_checkpoint, state, options.get("protected_checkpoint"))
+            logger.info("Resumed joint training from %s at step %d", plan.resume_from_checkpoint, state["global_step"])
     else:
         # Model initialization is identical on each replica. Dropout RNG is per rank.
         set_seed(seed + rank)
