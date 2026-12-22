@@ -67,9 +67,15 @@ class DecoderOnlySegmentation(nn.Module):
         if input_ids.size(1) > self.context_size:
             raise ValueError("Decoder input exceeds configured context")
         labels = T5GemmaSegmentationHead._categorical_targets(letter_level_labels, valid)
-        previous = self.label_embedding(labels[:, :-1])
-        hidden = self._decode(input_ids, previous).last_hidden_state
-        logits = self.classifier(hidden).unflatten(-1, (-1, 2))
+        # Very short CUDA sequences can switch BF16 reduction order with
+        # batch size. Use a common minimum extent, then discard right padding.
+        length = input_ids.size(1)
+        pad = max(0, min(self.context_size, 4096) - length) if input_ids.is_cuda else 0
+        if pad:
+            input_ids = F.pad(input_ids, (0, pad), value=4)
+        history = F.pad(labels, (0, pad)) if pad else labels
+        hidden = self._decode(input_ids, self.label_embedding(history[:, :-1])).last_hidden_state
+        logits = self.classifier(hidden)[:, :length].contiguous().unflatten(-1, (-1, 2))
         return TokenClassifierOutput(
             loss=self.loss_fn(logits, labels.masked_fill(~valid, -100)),
             logits=T5GemmaSegmentationHead._five_track_compatibility_logits(logits[:, :, 0]),

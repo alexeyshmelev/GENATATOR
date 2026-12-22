@@ -189,6 +189,15 @@ def build_model(cfg: Dict[str, Any], task: str):
     binding = cfg["model"].get("speed_decorator")
     if binding is None:
         return _build_model(cfg, task)
+    if binding == "decoder_cuda":
+        if task != "segmentation" or cfg["model"].get("backbone_kind") != "decoder_only":
+            raise ValueError("decoder_cuda requires standalone DNA segmentation")
+        model = _build_model(cfg, task)
+        if not torch.cuda.is_available():
+            return model
+        from kernels.decoder_only import accelerate
+
+        return accelerate(model)
     if binding == "a100":
         from kernels.a100_joint import accelerate
 

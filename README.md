@@ -84,6 +84,8 @@ torchrun --standalone --nproc-per-node=2 --module segmentation.train \
 
 With `backbone_kind=decoder_only`, the built-in `dna5` tokenizer maps A/C/G/T/N to 0–4. The causal decoder adds the previous label embedding (BOS at the crop start) to the current base embedding. Frozen cross-attention receives one zero vector. Offset 1 predicts the current label and the other 99 predict successive labels. Loss averages valid predictions within each transcript, then across the batch. Right padding never contributes.
 
+Set `model.speed_decorator` to `decoder_cuda` for the Triton loss and the single-key cross-attention shortcut, or omit it for standard PyTorch. The configs use four transcripts per GPU at 8,192 bases and two at 32,768. CUDA batches shorter than 4,096 positions are padded internally to stabilize BF16 logits. Padding is removed before scoring. Validation uses one transcript per GPU.
+
 Training crops long transcripts at random with a 500-base end margin. Teacher-forced validation uses the first context of each status-1 human chr20 transcript and scores first-offset exon interval F1. Separate GFF inference feeds back predicted labels.
 
 ### Single-task commands

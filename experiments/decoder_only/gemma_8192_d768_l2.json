@@ -18,7 +18,8 @@
       "dropout_rate": 0.0,
       "attention_dropout": 0.0,
       "multi_token_prediction": 100
-    }
+    },
+    "speed_decorator": "decoder_cuda"
   },
   "train_dataset": {
     "path": "AIRI-Institute/genatator-gene-segmentation-dataset",
