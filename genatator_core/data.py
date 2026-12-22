@@ -2362,7 +2362,11 @@ class GenatatorDataset(torch.utils.data.Dataset):
         return item
 
     def _tokenize_token_task(self, dna: str, labels: np.ndarray, meta: ParsedMetadata, local_start: int) -> Dict[str, Any]:
-        if self.model_family == "nucleotide":
+        if isinstance(self.tokenizer, DNA5Tokenizer):
+            item = self.tokenizer.encode(dna, labels)
+            if self.for_inference:
+                inference_offsets = [(i, i + 1) for i in range(len(dna))]
+        elif self.model_family == "nucleotide":
             nucleotide_special_tokens = int(self.tokenizer.num_special_tokens_to_add(pair=False))
             enc = self._tokenize_basic(
                 dna,
@@ -2439,7 +2443,45 @@ class GenatatorDataset(torch.utils.data.Dataset):
         return item
 
 
-def make_tokenizer(path_or_repo: str, trust_remote_code: bool = True) -> PreTrainedTokenizerBase:
+class DNA5Tokenizer:
+    """One id per base. Right padding uses N and is excluded by the length mask."""
+
+    alphabet = "ACGTN"
+    padding_side = "right"
+    pad_token_id = 4
+    cls_token_id = sep_token_id = None
+    _lookup = np.full(256, -1, dtype=np.int64)
+    _lookup[list(alphabet.encode())] = np.arange(5)
+
+    def __len__(self):
+        return len(self.alphabet)
+
+    def convert_tokens_to_ids(self, base):
+        return self.alphabet.index(base)
+
+    def encode(self, dna, labels):
+        ids = self._lookup[np.frombuffer(dna.encode("ascii"), dtype=np.uint8)]
+        if not len(ids) or ids.min() < 0:
+            raise ValueError("Expected nonempty DNA containing only A, C, G, T, N")
+        return {
+            "input_ids": torch.from_numpy(ids),
+            "letter_level_labels": torch.as_tensor(np.ascontiguousarray(labels), dtype=torch.float32),
+            "letter_level_labels_mask": torch.ones(len(ids), dtype=torch.bool),
+        }
+
+    def collate(self, samples):
+        return {
+            key: torch.nn.utils.rnn.pad_sequence(
+                [row[key] for row in samples], batch_first=True,
+                padding_value=self.pad_token_id if key == "input_ids" else 0,
+            )
+            for key in samples[0]
+        }
+
+
+def make_tokenizer(path_or_repo: str, trust_remote_code: bool = True) -> PreTrainedTokenizerBase | DNA5Tokenizer:
+    if path_or_repo == "dna5":
+        return DNA5Tokenizer()
     tok = AutoTokenizer.from_pretrained(local_or_remote(path_or_repo), trust_remote_code=trust_remote_code, use_fast=True)
     if tok.pad_token_id is None:
         raise RuntimeError(f"Tokenizer {path_or_repo} must define pad_token_id.")

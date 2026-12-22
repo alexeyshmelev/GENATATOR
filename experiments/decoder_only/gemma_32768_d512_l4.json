@@ -1,0 +1,88 @@
+{
+  "task": "segmentation",
+  "seed": 42,
+  "model": {
+    "family": "gpt",
+    "backbone_kind": "decoder_only",
+    "tokenizer_path": "dna5",
+    "vocab_size": 5,
+    "allow_unsafe_torch_load_with_torch_lt_2_6": true,
+    "checkpoint_path": null,
+    "gpt": {
+      "context_size": 32768,
+      "decoder_hidden_size": 512,
+      "decoder_intermediate_size": 2048,
+      "num_decoder_layers": 4,
+      "num_attention_heads": 8,
+      "num_key_value_heads": 8,
+      "dropout_rate": 0.0,
+      "attention_dropout": 0.0,
+      "multi_token_prediction": 100
+    }
+  },
+  "train_dataset": {
+    "path": "AIRI-Institute/genatator-gene-segmentation-dataset",
+    "config_name": "train-multi-specie",
+    "split": "train",
+    "genomes": [],
+    "chromosomes": [],
+    "max_nucleotides": 32768,
+    "crop_margin": 500,
+    "statuses": null,
+    "loader": "direct_parquet",
+    "parquet_batch_size": 64,
+    "random_crop": true,
+    "revision": "3cf4012e0c31cc1af4a93bbc91df694710658523"
+  },
+  "eval_dataset": {
+    "path": "AIRI-Institute/genatator-gene-segmentation-dataset",
+    "config_name": "val-human",
+    "split": "validation",
+    "genomes": [
+      "GCF_009914755.1"
+    ],
+    "chromosomes": [
+      "NC_060944.1"
+    ],
+    "max_nucleotides": 32768,
+    "crop_margin": 500,
+    "statuses": [
+      1
+    ],
+    "loader": "direct_parquet",
+    "parquet_batch_size": 64,
+    "random_crop": false,
+    "revision": "3cf4012e0c31cc1af4a93bbc91df694710658523"
+  },
+  "true_gff": "datasets/chr20.gff",
+  "training": {
+    "output_dir": "runs/decoder_only/gemma_32768_d512_l4",
+    "custom_prefix": "gemma_32768_d512_l4",
+    "overwrite_output_dir": false,
+    "max_steps": 500000,
+    "per_device_train_batch_size": 2,
+    "per_device_eval_batch_size": 1,
+    "gradient_accumulation_steps": 1,
+    "max_grad_norm": 1.0,
+    "learning_rate": 5e-05,
+    "weight_decay": 0.0001,
+    "warmup_steps": 1000,
+    "lr_scheduler_type": "constant_with_warmup",
+    "logging_steps": 50,
+    "eval_steps": 1250,
+    "save_steps": 1250,
+    "save_total_limit": 3,
+    "load_best_model_at_end": true,
+    "metric_for_best_model": "interval_f1_exon",
+    "greater_is_better": true,
+    "dataloader_num_workers": 6,
+    "bf16": true,
+    "fp16": false,
+    "resume_from_checkpoint": null,
+    "automatic_restart": true,
+    "save_safetensors": false,
+    "logging_interval": 50,
+    "eval_accumulation_steps": 1,
+    "patience": 25
+  }
+}

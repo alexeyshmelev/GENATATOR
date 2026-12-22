@@ -83,6 +83,10 @@ def gpt_encoder_family(model_cfg: Dict[str, Any]) -> str:
             f"found {wrappers}"
         )
     backbone_kind = str(model_cfg.get("backbone_kind", ""))
+    if backbone_kind == "decoder_only":
+        if wrappers or model_cfg.get("tokenizer_path") != "dna5":
+            raise ValueError("Decoder-only segmentation requires dna5 and no encoder wrappers")
+        return "decoder_only"
     if backbone_kind == "caduceus":
         if wrappers:
             raise RuntimeError("Caduceus GPT models cannot define RMT/AMT wrappers")
@@ -213,6 +217,14 @@ def _build_model(cfg: Dict[str, Any], task: str):
     if is_gpt and task != "segmentation":
         raise RuntimeError("family='gpt' is implemented only for segmentation")
     encoder_family = gpt_encoder_family(model_cfg) if is_gpt else family
+    if encoder_family == "decoder_only" and is_gpt:
+        from .decoder_only import DecoderOnlySegmentation
+
+        model = DecoderOnlySegmentation(**model_cfg["gpt"])
+        if model_cfg.get("checkpoint_path"):
+            load_finetuned_weights(model, model_cfg["checkpoint_path"])
+        _log_parameters(model)
+        return model
     normalize_memory_wrapper_config(model_cfg)
     if task == "transcript_type" and family not in {"plain", "caduceus", "rmt", "amt"}:
         raise RuntimeError(

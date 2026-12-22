@@ -825,7 +825,7 @@ def dataset_family_from_model(model_cfg: Dict[str, Any], task: str | None = None
     if family == "gpt":
         return (
             "nucleotide"
-            if model_cfg.get("backbone_kind") == "caduceus"
+            if model_cfg.get("backbone_kind") in {"caduceus", "decoder_only"}
             else "bpe_gpt"
         )
     # RMT and AMT are sequence wrappers for transcript-type prediction.  They
@@ -956,10 +956,13 @@ def validate_rules(cfg: Dict[str, Any], task: str) -> None:
     if type(automatic_restart) is not bool:
         raise RuntimeError("training.automatic_restart must be true or false")
     tr["automatic_restart"] = automatic_restart
-    if train_bs != 1 or eval_bs != 1:
-        raise RuntimeError(
-            "GENATATOR requires per_device_train_batch_size=1 and per_device_eval_batch_size=1 for every task/model"
-        )
+    standalone = family == "gpt" and backbone_kind == "decoder_only"
+    if train_bs < 1 or (train_bs != 1 and not standalone) or eval_bs != 1:
+        raise RuntimeError("Batch size must be one except when training the standalone DNA decoder")
+    if standalone:
+        for split in ("train_dataset", "eval_dataset"):
+            if cfg[split]["max_nucleotides"] != model_cfg["gpt"]["context_size"]:
+                raise ValueError(f"{split}.max_nucleotides must match the decoder context")
     configured_task = str(cfg.get("task", task))
     if configured_task != task:
         raise RuntimeError(f"Config task={configured_task!r} does not match requested task={task!r}")
@@ -1134,7 +1137,7 @@ def train_from_config(config_path: str, task: str | None = None) -> None:
         overwrite_output_dir=False,
         max_steps=int(tr.get("max_steps", -1)),
         num_train_epochs=float(tr.get("num_train_epochs", 1.0)),
-        per_device_train_batch_size=1,
+        per_device_train_batch_size=int(tr.get("per_device_train_batch_size", 1)),
         per_device_eval_batch_size=1,
         # Critical for long nucleotide-level validation. Transformers otherwise
         # keeps all prediction/label tensors on the GPU until the whole eval
@@ -1201,7 +1204,7 @@ def train_from_config(config_path: str, task: str | None = None) -> None:
         args=args,
         train_dataset=train_dataset,
         eval_dataset=eval_dataset,
-        data_collator=GenatatorCollator(),
+        data_collator=tokenizer.collate if model_cfg.get("backbone_kind") == "decoder_only" else GenatatorCollator(),
         compute_metrics=metric_for_task(task),
         sequential_train=bool(tr.get("sequential_train", False)),
         allow_legacy_torch_load=bool(

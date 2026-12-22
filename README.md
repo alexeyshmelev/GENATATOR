@@ -73,6 +73,19 @@ Both configs use 22,222 encoder positions, AMT segments of 8,172 BPE tokens plus
 
 The `a100` decorator uses BF16, SM80, CUDA 12 and `nvcc`. For the optimized T5Gemma generation path, use PyTorch 2.5.1, Triton 3.1.0 and **Transformers 4.55.4** in the installation command above. Dense global attention during training uses FlashAttention with the original 10% dropout. Its random masks can differ at the same seed. Evaluation disables dropout.
 
+### Standalone DNA decoder
+
+The [24 decoder configs](experiments/decoder_only) train T5Gemma from scratch on all multispecies isoforms. Each config selects 8,192 or 32,768 bases, 2/4/6/8 layers, and width 256/512/768. Run from the repository root with the dataset available locally or through Hugging Face.
+
+```bash
+torchrun --standalone --nproc-per-node=2 --module segmentation.train \
+  --config experiments/decoder_only/gemma_8192_d256_l2.json
+```
+
+With `backbone_kind=decoder_only`, the built-in `dna5` tokenizer maps A/C/G/T/N to 0–4. The causal decoder adds the previous label embedding (BOS at the crop start) to the current base embedding. Frozen cross-attention receives one zero vector. Offset 1 predicts the current label and the other 99 predict successive labels. Loss averages valid predictions within each transcript, then across the batch. Right padding never contributes.
+
+Training crops long transcripts at random with a 500-base end margin. Teacher-forced validation uses the first context of each status-1 human chr20 transcript and scores first-offset exon interval F1. Separate GFF inference feeds back predicted labels.
+
 ### Single-task commands
 
 Each line launches a separate experiment. The JSON field `task` selects the objective. For distributed training, replace `python -m` with `torchrun --standalone --nproc-per-node=4 --module` and adjust the process count.
@@ -142,11 +155,11 @@ Use a checked-in JSON close to the desired architecture. Single-task training us
 
 ### Training controls
 
-All fields in this table belong to `training`. The shipped configs use a single sample per GPU per microbatch. The [single-task validator](genatator_core/train_common.py) checks model and dataset combinations.
+All fields in this table belong to `training`. The [single-task validator](genatator_core/train_common.py) checks model and dataset combinations.
 
 | Fields | Effect |
 | --- | --- |
-| `per_device_train_batch_size`, `per_device_eval_batch_size`, `gradient_accumulation_steps` | Keep both batch sizes at 1. Samples per optimizer step = number of ranks × accumulation steps. |
+| `per_device_train_batch_size`, `per_device_eval_batch_size`, `gradient_accumulation_steps` | Only the standalone DNA decoder supports training batches above one. Validation uses one sample per rank. Samples per step = ranks × training batch size × accumulation steps. |
 | `max_steps`, `learning_rate`, `lr_scheduler_type`, `warmup_steps` | Optimizer update limit, learning rate, scheduler and warmup duration. The templates use `constant_with_warmup`. |
 | `weight_decay`, `max_grad_norm`, `bf16`, `fp16` | Weight decay, gradient clipping and precision. Joint training accepts BF16 or FP32. Keep `fp16` off for joint runs. |
 | `logging_steps`, `eval_steps`, `save_steps` | Intervals measured in optimizer steps. Joint runs also save at validation. For single-task logging, check `logging_interval` if present. |

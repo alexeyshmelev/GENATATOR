@@ -244,6 +244,7 @@ class T5GemmaSegmentationHead(nn.Module):
         context_size: int,
         dropout_rate: float,
         attention_dropout: float,
+        compact_vocab: bool = False,
     ) -> nn.Module:
         if T5GemmaDecoder is None or T5GemmaConfig is None or T5GemmaModuleConfig is None:
             raise RuntimeError(
@@ -297,6 +298,9 @@ class T5GemmaSegmentationHead(nn.Module):
         # Teacher-forcing inputs are unpadded and receive mask mappings with
         # None values, allowing fused causal self-attention and unmasked cross-
         # attention without any dense 4-D masks.
+        if compact_vocab:
+            # The parent config in some Transformers releases resets this to 256k.
+            config.decoder.vocab_size = module_kwargs["vocab_size"]
         config._attn_implementation = "sdpa"
         config.decoder._attn_implementation = "sdpa"
         return T5GemmaDecoder(config.decoder)
