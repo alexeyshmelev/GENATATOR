@@ -159,6 +159,8 @@ def canonical_training_config(
     training["output_dir"] = str(Path(output_base_dir).expanduser().resolve())
     training.pop("output_base_dir", None)
     training.pop("overwrite_output_dir", None)
+    # Patience changes when training stops, not which checkpoint can resume.
+    training.pop("patience", None)
     training.setdefault("automatic_restart", True)
     return normalized
 

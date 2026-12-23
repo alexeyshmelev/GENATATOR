@@ -103,7 +103,7 @@ python -m transcript_type.train --config transcript_type/configs/short_human/mod
 
 Each launch creates a timestamped directory under `training.output_dir`. Keep the saved `training_config.json` with the run. Use the run-level `evaluation_config.json` for the selected model or a checkpoint's own config for that step. Joint training writes these at checkpoint time, along with `validation/step-N.json` at each evaluation and TensorBoard events under `tensorboard/`.
 
-With `automatic_restart: true`, the launcher checks the immediately preceding run under the same output directory. If the effective config matches, it resumes from the newest complete checkpoint there. To start fresh, set `automatic_restart` to `false` and `resume_from_checkpoint` to `null`. An explicit checkpoint takes precedence. Joint resume also requires the same data, GPU count and accumulation.
+With `automatic_restart: true`, the launcher checks the immediately preceding run under the same output directory. If the effective config matches apart from `training.patience`, it resumes from the newest complete checkpoint there. The current config sets the patience limit. The checkpoint retains the number of consecutive validations without improvement. To start fresh, set `automatic_restart` to `false` and `resume_from_checkpoint` to `null`. An explicit checkpoint takes precedence. Joint resume also requires the same data, GPU count and accumulation.
 
 ```bash
 python -m genatator_core.joint.train --config experiments/joint_models/junction_train.json \

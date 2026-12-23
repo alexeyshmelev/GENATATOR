@@ -237,6 +237,17 @@ class GenatatorTrainer(Trainer):
             context=context,
         )
 
+    def _load_callback_state(self) -> None:
+        # Transformers recreates callbacks from saved constructor arguments.
+        # Keep each configured patience while restoring the accumulated count.
+        def early_stoppers():
+            return [cb for cb in self.callback_handler.callbacks if isinstance(cb, EarlyStoppingCallback)]
+
+        limits = [cb.early_stopping_patience for cb in early_stoppers()]
+        super()._load_callback_state()
+        for callback, patience in zip(early_stoppers(), limits):
+            callback.early_stopping_patience = patience
+
     def _load_best_model(self):
         self._enable_trusted_checkpoint_loading("GenatatorTrainer._load_best_model")
         logger.info(
