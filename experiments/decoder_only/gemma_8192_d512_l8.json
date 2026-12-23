@@ -84,6 +84,6 @@
     "save_safetensors": false,
     "logging_interval": 50,
     "eval_accumulation_steps": 1,
-    "patience": 25
+    "patience": 250
   }
 }
