@@ -82,11 +82,11 @@ torchrun --standalone --nproc-per-node=2 --module segmentation.train \
   --config experiments/decoder_only/gemma_8192_d256_l2.json
 ```
 
-With `backbone_kind=decoder_only`, the built-in `dna5` tokenizer maps A/C/G/T/N to 0–4. The causal decoder adds the previous label embedding (BOS at the crop start) to the current base embedding. Frozen cross-attention receives one zero vector. Offset 1 predicts the current label and the other 99 predict successive labels. Loss averages valid predictions within each transcript, then across the batch. Right padding never contributes.
+With `backbone_kind=decoder_only`, the built-in `dna5` tokenizer maps A/C/G/T/N to 0–4. The causal decoder adds the previous label embedding (BOS at the crop start) to the current base embedding. Each layer cross-attends to the same nucleotide embeddings with aligned rotary positions. A crop of C labels sees up to C + `encoder_lookahead` bases from its start (2C in the grid). Only the first C positions provide labels. At transcript ends, the memory stops at the last real base. Offset 1 predicts the current label and the other 99 predict successive labels. Loss averages valid predictions within each transcript, then across the batch. Right padding never contributes.
 
-Set `model.speed_decorator` to `decoder_cuda` for the Triton loss and the single-key cross-attention shortcut, or omit it for standard PyTorch. The configs use four transcripts per GPU at 8,192 bases and two at 32,768. CUDA batches shorter than 4,096 positions are padded internally to stabilize BF16 logits. Padding is removed before scoring. Validation uses one transcript per GPU.
+Set `model.speed_decorator` to `decoder_cuda` for the fused multi-offset Triton loss, or omit it for standard PyTorch. The configs use four transcripts per GPU at 8,192 bases and two at 32,768. CUDA batches shorter than 4,096 positions are padded internally to stabilize BF16 logits. Padding is removed before scoring. Validation uses one transcript per GPU.
 
-Training crops long transcripts at random with a 500-base end margin. Teacher-forced validation uses the first context of each status-1 human chr20 transcript and scores first-offset exon interval F1. Separate GFF inference feeds back predicted labels.
+Runs use `runs/decoder_dna/`, up to 10,000,000 updates and patience of 1,000 validations. Training crops long transcripts at random with a 500-base end margin. Teacher-forced validation uses the first context of each status-1 human chr20 transcript and scores first-offset exon interval F1. Separate GFF inference feeds back predicted labels.
 
 ### Single-task commands
 

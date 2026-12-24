@@ -2264,6 +2264,9 @@ class GenatatorDataset(torch.utils.data.Dataset):
                 raise RuntimeError("Segmentation transcript row is missing labels")
             labels = np.asarray(row["labels"][s:e], dtype=np.float32)[:, self.target_indices]
         meta = parse_metadata(row.get("metadata", {}))
+        # Extra bases are cross-attention memory only. Preserve the crop and all label bounds.
+        if isinstance(self.tokenizer, DNA5Tokenizer) and not self.for_inference:
+            e += self.cfg.get("encoder_lookahead", 0)
         return seq[s:e], labels, meta, s
 
     def __getitem__(self, idx: int) -> Dict[str, Any]:
@@ -2466,17 +2469,19 @@ class DNA5Tokenizer:
         return {
             "input_ids": torch.from_numpy(ids),
             "letter_level_labels": torch.as_tensor(np.ascontiguousarray(labels), dtype=torch.float32),
-            "letter_level_labels_mask": torch.ones(len(ids), dtype=torch.bool),
+            "letter_level_labels_mask": torch.ones(len(labels), dtype=torch.bool),
         }
 
     def collate(self, samples):
-        return {
+        batch = {
             key: torch.nn.utils.rnn.pad_sequence(
                 [row[key] for row in samples], batch_first=True,
                 padding_value=self.pad_token_id if key == "input_ids" else 0,
             )
             for key in samples[0]
         }
+        batch["dna_lengths"] = tuple(len(row["input_ids"]) for row in samples)
+        return batch
 
 
 def make_tokenizer(path_or_repo: str, trust_remote_code: bool = True) -> PreTrainedTokenizerBase | DNA5Tokenizer:

@@ -17,7 +17,8 @@
       "num_key_value_heads": 4,
       "dropout_rate": 0.0,
       "attention_dropout": 0.0,
-      "multi_token_prediction": 100
+      "multi_token_prediction": 100,
+      "encoder_lookahead": 8192
     },
     "speed_decorator": "decoder_cuda"
   },
@@ -57,10 +58,10 @@
   },
   "true_gff": "datasets/chr20.gff",
   "training": {
-    "output_dir": "runs/decoder_only/gemma_8192_d256_l4",
+    "output_dir": "runs/decoder_dna/gemma_8192_d256_l4",
     "custom_prefix": "gemma_8192_d256_l4",
     "overwrite_output_dir": false,
-    "max_steps": 500000,
+    "max_steps": 10000000,
     "per_device_train_batch_size": 4,
     "per_device_eval_batch_size": 1,
     "gradient_accumulation_steps": 1,
@@ -84,6 +85,6 @@
     "save_safetensors": false,
     "logging_interval": 50,
     "eval_accumulation_steps": 1,
-    "patience": 250
+    "patience": 1000
   }
 }

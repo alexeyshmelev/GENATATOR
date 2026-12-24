@@ -1105,6 +1105,9 @@ def train_from_config(config_path: str, task: str | None = None) -> None:
     train_data_cfg["model_family"] = dataset_family
     eval_data_cfg = dict(cfg["eval_dataset"])
     eval_data_cfg["model_family"] = dataset_family
+    if model_cfg.get("backbone_kind") == "decoder_only":
+        for dataset in (train_data_cfg, eval_data_cfg):
+            dataset["encoder_lookahead"] = model_cfg["gpt"]["encoder_lookahead"]
     logger.info("[dataset.train] %s", train_data_cfg)
     logger.info("[dataset.eval] %s", eval_data_cfg)
     train_dataset = GenatatorDataset(train_data_cfg, task=task, tokenizer=tokenizer, nucleotide_tokenizer=nucleotide_tokenizer, is_train=True)

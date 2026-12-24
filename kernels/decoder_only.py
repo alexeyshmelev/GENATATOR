@@ -1,7 +1,5 @@
 """Training kernels for the standalone DNA decoder. The state dict is unchanged."""
 
-from types import MethodType
-
 import torch
 import triton
 import triton.language as tl
@@ -61,16 +59,6 @@ class _OffsetLoss(torch.autograd.Function):
         return grad, None
 
 
-def _one_key(self, hidden_states, encoder_hidden_states, **kwargs):
-    # With one unmasked key the softmax is exactly 1 for every query.
-    values = self.o_proj(self.v_proj(encoder_hidden_states))
-    return values.expand_as(hidden_states), None
-
-
 def accelerate(model):
-    if model.decoder.config.attention_dropout or model.decoder.config.dropout_rate:
-        raise ValueError("Optimized decoder training requires zero dropout")
-    for layer in model.decoder.layers:
-        layer.cross_attn.forward = MethodType(_one_key, layer.cross_attn)
     model.loss_fn = _OffsetLoss.apply
     return model
